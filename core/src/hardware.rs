@@ -209,7 +209,7 @@ pub async fn collect() -> HwReport {
     });
 
     let mut missing = Vec::new();
-    for t in ["qemu-img", "genisoimage", "ip", "openssl"] {
+    for t in ["qemu-img", "genisoimage", "ip", "openssl", "dnsmasq"] {
         if cmd::which(t).is_none() {
             missing.push(t);
         }
@@ -218,7 +218,7 @@ pub async fn collect() -> HwReport {
         id: "tools",
         title: "Системные утилиты",
         status: if missing.is_empty() { Status::Ok } else { Status::Fail },
-        detail: if missing.is_empty() { "qemu-img, genisoimage, ip, openssl".into() } else { format!("нет: {}", missing.join(", ")) },
+        detail: if missing.is_empty() { "qemu-img, genisoimage, ip, openssl, dnsmasq".into() } else { format!("нет: {}", missing.join(", ")) },
         protects: "Создание сред и проверка политики",
     });
 
