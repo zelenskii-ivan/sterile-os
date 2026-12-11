@@ -117,7 +117,10 @@ pub fn domain_xml(ws: &WorkspaceRec, disk: &Path, seed: &Path) -> String {
     <controller type='usb' model='none'/>
     <serial type='pty'><target port='0'/></serial>
     <console type='pty'><target type='serial' port='0'/></console>
-    <video><model type='none'/></video>
+    <!-- A VGA adapter is required: without it the guest's GRUB never hands over to the
+         kernel (found by vm-e2e/boot-diag). There is still no <graphics>, so the screen is
+         not exported anywhere. -->
+    <video><model type='vga' vram='16384' heads='1' primary='yes'/></video>
     <memballoon model='none'/>
     <rng model='virtio'><backend model='random'>/dev/urandom</backend></rng>
   </devices>
@@ -318,6 +321,7 @@ mod tests {
         }
         assert!(x.contains("<controller type='usb' model='none'/>"));
         assert!(x.contains("<memballoon model='none'/>"));
+        assert!(x.contains("<model type='vga'"), "guest needs a VGA adapter to boot (GRUB)");
         assert!(x.contains("<nosharepages/>"));
         assert!(x.contains("52:54:00:77:03:0a"));
     }
