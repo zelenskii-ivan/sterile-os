@@ -60,6 +60,10 @@ jobs:
           sudo cp /var/log/sterile-install.log /tmp/ 2>/dev/null || true
           sudo chmod a+r /tmp/*.txt /tmp/*.log /tmp/*.json 2>/dev/null || true
           tail -40 /tmp/journal.txt || true
+          echo "---- qemu log ----"; sudo tail -40 /var/log/libvirt/qemu/sterile-ci.log || true
+          echo "---- domain ----"; sudo virsh -c qemu:///system list --all || true
+          sudo virsh -c qemu:///system domblklist sterile-ci 2>/dev/null || true
+          echo "---- apparmor denials ----"; sudo journalctl -k --no-pager | grep -i 'apparmor="DENIED"' | tail -20 || true
 
       - uses: actions/upload-artifact@v4
         if: always()

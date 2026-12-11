@@ -71,7 +71,7 @@ class Guest:
     def __init__(self, password):
         self.c = pexpect.spawn("virsh", ["-c", "qemu:///system", "console", f"sterile-{WS}", "--force"],
                                encoding="utf-8", timeout=30, codec_errors="replace")
-        self.c.logfile_read = open("/tmp/guest-console.log", "a")
+        self.c.logfile_read = open("/tmp/guest-console.log", "a", buffering=1)
         deadline = time.time() + 420
         while time.time() < deadline:
             self.c.sendline("")
@@ -79,6 +79,8 @@ class Guest:
             if i == 0:
                 break
         else:
+            print("---- guest serial console (tail) ----")
+            print(open("/tmp/guest-console.log", errors="replace").read()[-6000:])
             raise RuntimeError("no login prompt on serial console")
         self.c.sendline("sterile")
         self.c.expect(r"[Pp]assword:", timeout=30)
