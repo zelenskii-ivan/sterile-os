@@ -218,7 +218,11 @@ pub async fn collect() -> HwReport {
         id: "tools",
         title: "Системные утилиты",
         status: if missing.is_empty() { Status::Ok } else { Status::Fail },
-        detail: if missing.is_empty() { "qemu-img, genisoimage, ip, openssl, dnsmasq".into() } else { format!("нет: {}", missing.join(", ")) },
+        detail: if missing.is_empty() {
+            "qemu-img, genisoimage, ip, openssl, dnsmasq".into()
+        } else {
+            format!("нет: {}", missing.join(", "))
+        },
         protects: "Создание сред и проверка политики",
     });
 
