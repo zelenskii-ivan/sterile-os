@@ -25,12 +25,6 @@ jobs:
             echo "=== $name: boots=$(grep -c 'Booting' out.txt) kernel_lines=$(grep -c -E 'Linux version|systemd|login:' out.txt)"
             grep -a -m3 -E 'Linux version|login:|Kernel panic|panic' out.txt | cut -c1-160
             rm -f o.qcow2 out.txt; }
-          run "q35 host" -machine q35 -cpu host
-          run "q35 host,-svm" -machine q35 -cpu host,-svm
-          run "q35 EPYC" -machine q35 -cpu EPYC
-          run "q35 qemu64" -machine q35 -cpu qemu64
-          run "q35 max" -machine q35 -cpu max
-          run "pc host" -machine pc -cpu host
-          run "q35 host x2apic-off" -machine q35 -cpu host,-x2apic
-          run "q35 host UEFI" -machine q35 -cpu host -bios /usr/share/ovmf/OVMF.fd
-          run "q35 qemu64 UEFI" -machine q35 -cpu qemu64 -bios /usr/share/ovmf/OVMF.fd
+          run "nodefaults vga-none (as libvirt domain)" -machine q35 -cpu host -nodefaults -vga none
+          run "nodefaults vga-std" -machine q35 -cpu host -nodefaults -vga std
+          run "defaults vga-none" -machine q35 -cpu host -vga none
