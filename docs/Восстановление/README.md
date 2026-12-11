@@ -16,7 +16,9 @@
 | Токен панели | `/var/lib/sterile/api.token` | перевыпуск (см. ниже) |
 | Диски сред | `/var/lib/libvirt/images/sterile/ws-<имя>/disk.qcow2` | **бэкап** |
 | Базовый образ | `/var/lib/libvirt/images/sterile/base.qcow2` | повторная загрузка |
-| Параметр ядра | `/etc/sysctl.d/60-sterile.conf` | переустановка |
+| Параметры ядра | `/etc/sysctl.d/60-sterile.conf` (ip_forward, arp_ignore) | переустановка |
+| Хук libvirt | `/etc/libvirt/hooks/network` | переустановка (+ `systemctl restart libvirtd`) |
+| Якорь журнала | `/var/lib/sterile/audit.head` | **бэкап вместе с audit.db** |
 | Журнал установки | `/var/log/sterile-install.log` | — |
 
 Версии, с которыми собран релиз: Rust 1.97, Node 22, зависимости зафиксированы в
@@ -53,6 +55,10 @@ sudo systemctl start sterile-core
 ```bash
 sudo rm /var/lib/sterile/api.token && sudo systemctl restart sterile-core
 ```
+Перезапуск заодно завершает все открытые сессии браузера. Войти снова — `sterile-control`.
+
+**Сеть среды не запускается: «STERILE: ruleset not verified».** Так срабатывает защита (хук libvirt).
+Выполните `sudo sterile-core netguard`, затем запустите среду из панели.
 
 **Сетевая политика «расхождение».** Сторож восстанавливает её сам в течение 10 с (работающие VM на это время приостанавливаются). Вручную:
 ```bash
@@ -78,7 +84,7 @@ for d in $(sudo virsh -c qemu:///system list --all --name | grep '^sterile-'); d
 for n in $(sudo virsh -c qemu:///system net-list --all --name | grep '^sterile-'); do
   sudo virsh -c qemu:///system net-destroy $n; sudo virsh -c qemu:///system net-undefine $n; done
 sudo nft delete table inet sterile
-sudo rm -f /usr/bin/sterile-core /usr/bin/sterile-control /etc/systemd/system/sterile-*.service \
+sudo rm -f /usr/bin/sterile-core /usr/bin/sterile-control /etc/systemd/system/sterile-*.service /etc/libvirt/hooks/network \
   /usr/share/applications/sterile-control.desktop /etc/sysctl.d/60-sterile.conf
 sudo rm -rf /usr/share/sterile /usr/share/doc/sterile
 sudo systemctl daemon-reload
