@@ -1,0 +1,73 @@
+name: vm-e2e
+
+# Full stack on a KVM-capable runner: install.sh → systemd → API → real Debian 13
+# guest → network checks from inside the guest → watchdog → delete.
+# Host is Ubuntu 24.04 (GitHub runner), not Debian 13 — see docs/ACCEPTANCE.md.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: enable KVM for the runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm && grep -cwE 'vmx|svm' /proc/cpuinfo
+
+      - name: build release (make dist)
+        run: make dist
+
+      - name: let workspace traffic past Docker's FORWARD DROP (documented fix)
+        run: |
+          sudo iptables -I DOCKER-USER -i stbr+ -j ACCEPT
+          sudo iptables -I DOCKER-USER -o stbr+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+      - name: install (two-step installer, non-interactive)
+        run: |
+          cd dist/sterile-os-*-x86_64
+          sudo ./install.sh --profile standard --yes
+
+      - name: service status
+        run: |
+          systemctl status sterile-netguard sterile-core --no-pager
+          sudo sterile-core verify
+
+      - name: full-stack VM test
+        run: |
+          sudo pip3 install --break-system-packages -q pexpect
+          sudo python3 tests/vm/vm_e2e.py
+
+      - name: diagnostics
+        if: always()
+        run: |
+          sudo journalctl -u sterile-core -u sterile-netguard --no-pager | tail -150 > /tmp/journal.txt || true
+          sudo nft list ruleset > /tmp/ruleset.txt 2>&1 || true
+          sudo cp /var/log/sterile-install.log /tmp/ 2>/dev/null || true
+          sudo chmod a+r /tmp/*.txt /tmp/*.log /tmp/*.json 2>/dev/null || true
+          tail -40 /tmp/journal.txt || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vm-e2e-logs
+          path: |
+            /tmp/journal.txt
+            /tmp/ruleset.txt
+            /tmp/guest-console.log
+            /tmp/vm-e2e-results.json
+            /tmp/sterile-install.log
