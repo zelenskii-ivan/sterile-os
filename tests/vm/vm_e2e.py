@@ -163,7 +163,6 @@ def main():
     check("DNS through allowlisted 9.9.9.9 works", code == 0, out.strip()[-80:])
     code, out = g.rc("(resolvectl dns 2>/dev/null; grep nameserver /etc/resolv.conf) | tr '\\n' ' '")
     check("Guest resolver is the allowlisted 9.9.9.9 (from DHCP)", "9.9.9.9" in out, out.strip()[-80:])
-    code, out = g.rc("ls /dev/vd* /dev/sr* 2>/dev/null | tr '\\n' ' '; ls /sys/bus/usb/devices 2>/dev/null | wc -l")
     code, out = g.rc("sudo ip addr add 10.77.0.99/24 dev $(ip -o -4 route show default | awk '{print $5}'); "
                      "curl -s -o /dev/null -m 6 --interface 10.77.0.99 https://1.1.1.1/; echo curl=$?; "
                      "sudo ip addr del 10.77.0.99/24 dev $(ip -o -4 route show default | awk '{print $5}')", timeout=40)
@@ -171,6 +170,7 @@ def main():
     check("Guest with root cannot use a spoofed source IP (nwfilter clean-traffic)", bool(m) and m.group(1) != "0", out.strip()[-60:])
     code, out = g.rc("curl -s -o /dev/null -m 6 -w '%{http_code}' https://1.1.1.1/; echo")
     check("Allowed HTTPS still works from the real address afterwards", re.search(r"\b(200|301|302|403)\b", out) is not None, out.strip()[-40:])
+    code, out = g.rc("ls /dev/vd* /dev/sr* 2>/dev/null | tr '\\n' ' '; ls /sys/bus/usb/devices 2>/dev/null | wc -l")
     check("Guest sees only its own disk + seed, no USB devices", "vda" in out and out.strip().endswith("0"), out.strip()[-80:])
 
     log("== Policy change cuts access live")
