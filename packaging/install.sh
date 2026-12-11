@@ -91,7 +91,7 @@ echo
 bold "Шаг 2 из 2: подтверждение конфигурации"
 cat <<EOF
   Профиль:               $PROFILE
-  Пакеты Debian:         libvirt-daemon-system dnsmasq-base qemu-system-x86 qemu-utils genisoimage nftables iproute2 openssl apparmor curl xdg-utils
+  Пакеты Debian:         libvirt-daemon-system dnsmasq-base qemu-system-x86 qemu-utils genisoimage nftables conntrack iproute2 openssl apparmor curl xdg-utils
   Будет установлено:     /usr/bin/sterile-core, /usr/bin/sterile-control, /usr/share/sterile/ui
   Службы:                sterile-netguard (до libvirt), sterile-core (API на 127.0.0.1:8737)
   Данные:                /var/lib/sterile (root:sterile, 0750) — БД, аудит, токен
@@ -110,7 +110,7 @@ step() { printf '\n→ %s\n' "$*"; }
 step "Установка системных пакетов"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q --no-install-recommends libvirt-daemon-system dnsmasq-base qemu-system-x86 qemu-utils genisoimage nftables iproute2 openssl apparmor curl ca-certificates xdg-utils
+apt-get install -y -q --no-install-recommends libvirt-daemon-system dnsmasq-base qemu-system-x86 qemu-utils genisoimage nftables conntrack iproute2 openssl apparmor curl ca-certificates xdg-utils
 
 step "Группа и каталоги"
 getent group sterile >/dev/null || groupadd --system sterile

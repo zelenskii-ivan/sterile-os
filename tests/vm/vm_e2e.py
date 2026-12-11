@@ -9,6 +9,7 @@ Runs against an installed system (install.sh + sterile-core.service):
 Requires root, /dev/kvm, `pip install pexpect`. Usage: sudo python3 tests/vm/vm_e2e.py
 """
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -93,7 +94,7 @@ class Guest:
         self.c.sendline(f"{cmd}; echo __RC=$?__")
         self.c.expect(r"__RC=(\d+)__", timeout=timeout)
         code = int(self.c.match.group(1))
-        out = self.c.before
+        out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", self.c.before)  # strip colours / bracketed-paste codes
         self.c.expect("STX> ")
         return code, out
 
@@ -147,7 +148,7 @@ def main():
     log("== Log in to the guest over the serial console")
     g = Guest(password)
     check("Guest booted and accepted the one-time password", True)
-    code, out = g.rc("ip -4 -o addr show scope global")
+    code, out = g.rc("ip -c=never -4 -o addr show scope global")
     check("Guest got its DHCP address 10.77.0.10", "10.77.0.10/" in out, out.strip().splitlines()[-1] if out.strip() else "")
 
     log("== Network tests FROM INSIDE the guest")
@@ -160,8 +161,8 @@ def main():
     check("Denied: STERILE API 10.77.0.1:8737", not tcp_from_guest(g, "10.77.0.1", 8737))
     code, out = g.rc("getent hosts example.com", timeout=30)
     check("DNS through allowlisted 9.9.9.9 works", code == 0, out.strip()[-80:])
-    code, out = g.rc("timeout 8 getent ahosts example.org >/dev/null; echo; cat /etc/resolv.conf | grep nameserver")
-    check("Guest resolver is the allowlisted 9.9.9.9 (from DHCP)", "9.9.9.9" in out, out.strip()[-60:])
+    code, out = g.rc("(resolvectl dns 2>/dev/null; grep nameserver /etc/resolv.conf) | tr '\\n' ' '")
+    check("Guest resolver is the allowlisted 9.9.9.9 (from DHCP)", "9.9.9.9" in out, out.strip()[-80:])
     code, out = g.rc("ls /dev/vd* /dev/sr* 2>/dev/null | tr '\\n' ' '; ls /sys/bus/usb/devices 2>/dev/null | wc -l")
     check("Guest sees only its own disk + seed, no USB devices", "vda" in out and out.strip().endswith("0"), out.strip()[-80:])
 
@@ -178,6 +179,7 @@ def main():
     check("Watchdog restored the ruleset", "network.restored" in kinds)
     restored = next((e for e in events if e["kind"] == "network.restored"), {})
     check("Running VM was paused during restore", restored.get("detail", {}).get("paused", 0) >= 1, str(restored.get("detail")))
+    check("Conntrack state from the unfiltered window was flushed", restored.get("detail", {}).get("conntrack_flushed") is True)
     _, net = api("GET", "/api/network")
     check("Kernel ruleset matches again", net["static"]["ok"])
     state = sh("virsh", "-c", "qemu:///system", "domstate", f"sterile-{WS}").stdout.strip()

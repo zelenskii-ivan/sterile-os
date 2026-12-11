@@ -118,7 +118,7 @@ pub fn domain_xml(ws: &WorkspaceRec, disk: &Path, seed: &Path) -> String {
     <serial type='pty'><target port='0'/></serial>
     <console type='pty'><target type='serial' port='0'/></console>
     <!-- A VGA adapter is required: without it the guest's GRUB never hands over to the
-         kernel (found by vm-e2e/boot-diag). There is still no <graphics>, so the screen is
+         kernel (found by vm-e2e/boot-diag). There is still no graphics element, so the screen is
          not exported anywhere. -->
     <video><model type='vga' vram='16384' heads='1' primary='yes'/></video>
     <memballoon model='none'/>
