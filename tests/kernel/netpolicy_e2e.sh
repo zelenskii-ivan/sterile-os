@@ -244,7 +244,7 @@ say "Regression (review #10): foreign netdev hook on a workspace bridge is repor
 nft add table netdev e2e_foreign
 nft add chain netdev e2e_foreign in '{ type filter hook ingress device stbr0 priority 0; }'
 FOUT=$("$BIN" --data-dir "$D" verify 2>/dev/null)
-case "$FOUT" in *"foreign hook: netdev chain"*) ok "verify reports foreign netdev hook" ;; *) bad "foreign netdev hook not reported" ;; esac
+case "$FOUT" in *'"netdev chain'*) ok "verify reports foreign netdev hook (as warning)" ;; *) bad "foreign netdev hook not reported" ;; esac
 nft delete table netdev e2e_foreign
 "$BIN" --data-dir "$D" verify >/dev/null 2>&1 && ok "verify clean again" || bad "verify after removing foreign hook"
 

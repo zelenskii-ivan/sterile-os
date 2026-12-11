@@ -45,6 +45,18 @@ pub struct StaticReport {
     pub differences: Vec<String>,
     pub ip_forward: Option<bool>,
     pub drop_counters: Vec<(String, u64)>,
+    /// Hooks outside `inet sterile` that touch workspace traffic. Not "drift": the
+    /// watchdog cannot remove them, so they never trigger restore/suspend. netdev hooks
+    /// on workspace devices block VM start (api.rs); bridge-family chains are expected
+    /// when libvirt's nwfilter (ebtables) is active and are informational.
+    pub warnings: Vec<String>,
+}
+
+impl StaticReport {
+    /// Foreign hooks that can redirect workspace traffic before our chains.
+    pub fn blocking_warnings(&self) -> Vec<&String> {
+        self.warnings.iter().filter(|w| w.starts_with("netdev") || w.starts_with("flowtable") || w.starts_with("cannot list")).collect()
+    }
 }
 
 async fn list_json(table: &str) -> Result<Option<Value>> {
@@ -219,15 +231,14 @@ pub async fn verify_static(workspaces: &[WorkspaceNet]) -> Result<StaticReport> 
             table_present: false,
             expected_items: exp.len(),
             live_items: 0,
-            differences: std::iter::once("table inet sterile is missing from the kernel".to_string())
-                .chain(foreign.iter().map(|f| format!("foreign hook: {f}")))
-                .collect(),
+            differences: vec!["table inet sterile is missing from the kernel".into()],
             ip_forward,
             drop_counters: vec![],
+            warnings: foreign,
         });
     };
     let got = normalize(&live);
-    let mut differences: Vec<String> = foreign.iter().map(|f| format!("foreign hook: {f}")).collect();
+    let mut differences: Vec<String> = Vec::new();
     let n = exp.len().max(got.len());
     for i in 0..n {
         match (exp.get(i), got.get(i)) {
@@ -250,6 +261,7 @@ pub async fn verify_static(workspaces: &[WorkspaceNet]) -> Result<StaticReport> 
         differences,
         ip_forward,
         drop_counters: drop_counters(&live),
+        warnings: foreign,
     })
 }
 

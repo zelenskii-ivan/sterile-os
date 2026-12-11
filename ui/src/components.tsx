@@ -47,6 +47,12 @@ export function StaticView({ r }: { r: StaticReport }) {
       {r.differences.length > 0 && (
         <ul className="diff">{r.differences.map((d, i) => <li key={i} className="mono">{d}</li>)}</ul>
       )}
+      {r.warnings?.length > 0 && (
+        <div className="small">
+          <p className="warn-text">Хуки вне таблицы STERILE, видящие трафик сред (netdev-хуки на устройствах сред блокируют запуск VM; таблицы bridge создаёт nwfilter libvirt):</p>
+          <ul>{r.warnings.map((w, i) => <li key={i} className="mono">{w}</li>)}</ul>
+        </div>
+      )}
       {r.drop_counters.length > 0 && (
         <p className="muted small">
           Отброшено пакетов: {r.drop_counters.map(([c, n]) => `${c}=${n}`).join(" · ")}

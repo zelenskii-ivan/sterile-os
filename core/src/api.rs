@@ -367,6 +367,17 @@ async fn start_ws(State(app): State<Shared>, Path(name): Path<String>) -> R<Json
         )?;
         return Err(ApiError(StatusCode::CONFLICT, "network ruleset verification failed; start refused".into()));
     }
+    if !st.blocking_warnings().is_empty() {
+        let _ = app.audit.record(
+            "api",
+            "workspace.start_refused",
+            json!({ "workspace": name, "reason": "foreign hooks", "hooks": st.blocking_warnings() }),
+        );
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("foreign netdev hooks on workspace devices: {:?}; start refused", st.blocking_warnings()),
+        ));
+    }
     app.sandbox.start_network(&ws).await?;
     let probe = app.probe(&ws, "api").await?;
     // probe.ok requires: positive control passed, no FAIL, and the local isolation

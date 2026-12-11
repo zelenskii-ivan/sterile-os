@@ -62,7 +62,7 @@ export interface Check { name: string; target: string; expect: string; verdict: 
 export interface ProbeReport { ok: boolean; workspace_index: number; checks: Check[]; duration_ms: number }
 export interface StaticReport {
   ok: boolean; table_present: boolean; expected_items: number; live_items: number;
-  differences: string[]; ip_forward: boolean | null; drop_counters: [string, number][];
+  differences: string[]; ip_forward: boolean | null; drop_counters: [string, number][]; warnings: string[];
 }
 export interface EgressRule { dest: string; proto: "tcp" | "udp"; port_from: number; port_to: number; note?: string }
 export interface Policy { egress: EgressRule[] }
