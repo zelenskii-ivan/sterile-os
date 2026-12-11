@@ -53,6 +53,7 @@ pub fn network_xml(ws: &WorkspaceRec, resolver: std::net::Ipv4Addr) -> String {
   <name>{name}</name>
   <forward mode='open'/>
   <bridge name='{br}' stp='off' delay='0'/>
+  <mac address='{brmac}'/>
   <dns enable='no'/>
   <ip address='{gw}' netmask='255.255.255.0'>
     <dhcp>
@@ -70,7 +71,14 @@ pub fn network_xml(ws: &WorkspaceRec, resolver: std::net::Ipv4Addr) -> String {
         gw = netpolicy::gateway(i),
         guest = netpolicy::guest_ip(i),
         mac = mac(i),
+        brmac = bridge_mac(i),
     )
+}
+
+/// Fixed bridge MAC: otherwise Linux uses the lowest port MAC, which changes when the
+/// probe's veth joins/leaves and breaks the guest's ARP entry for the gateway.
+pub fn bridge_mac(index: u8) -> String {
+    format!("52:54:00:77:{index:02x}:01")
 }
 
 pub fn domain_xml(ws: &WorkspaceRec, disk: &Path, seed: &Path) -> String {
@@ -321,6 +329,7 @@ mod tests {
         assert!(x.contains("<dns enable='no'/>"));
         assert!(x.contains("<bridge name='stbr3' stp='off'"), "STP must be off: it delays port forwarding and voids the probe");
         assert!(x.contains("10.77.3.1"));
+        assert!(x.contains("<mac address='52:54:00:77:03:01'/>"), "bridge MAC must be pinned");
         assert!(!x.contains("<ip family='ipv6'"));
     }
 

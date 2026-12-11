@@ -187,8 +187,21 @@ async fn teardown_probe(index: u8) {
     ip_quiet(&["netns", "del", &ns_name(index)]).await;
 }
 
+/// Pin the bridge MAC (addr_assign_type 3 = set by user) so that adding/removing the
+/// probe port never changes it — a change would break a running guest's ARP entry.
+async fn pin_bridge_mac(index: u8) -> Result<()> {
+    let br = netpolicy::bridge_name(index);
+    let assign = std::fs::read_to_string(format!("/sys/class/net/{br}/addr_assign_type")).unwrap_or_default();
+    if assign.trim() != "3" {
+        let mac = std::fs::read_to_string(format!("/sys/class/net/{br}/address")).context("read bridge MAC")?;
+        ip(&["link", "set", &br, "address", mac.trim()]).await?;
+    }
+    Ok(())
+}
+
 async fn setup_probe(index: u8) -> Result<()> {
     teardown_probe(index).await;
+    pin_bridge_mac(index).await?;
     let ns = ns_name(index);
     let (h, p) = (format!("stpv{index}"), format!("stpvp{index}"));
     ip(&["netns", "add", &ns]).await?;

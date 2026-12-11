@@ -33,7 +33,7 @@
 | `cargo test` | 19/19 |
 | `cargo clippy -D warnings`, `cargo fmt --check` | чисто |
 | `tsc` + `vite build` | без ошибок; внешних URL в бандле нет |
-| `tests/kernel/netpolicy_e2e.sh` | 29/29 (после исправлений по ревью), стабильно в 3 прогонах подряд |
+| `tests/kernel/netpolicy_e2e.sh` | 29/29 локально (5 прогонов подряд) и в GitHub Actions |
 | UI в headless Chrome | все разделы открываются, ошибок в консоли нет |
 | Защита API (curl) | без токена 401; чужой Host 403; чужой Origin 403 |
 
