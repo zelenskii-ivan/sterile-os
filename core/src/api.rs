@@ -149,16 +149,30 @@ impl App {
             }
             Ok(rep) => {
                 let _ = self.audit.record("watchdog", "network.drift_detected", json!({ "differences": rep.differences }));
-                match self.enforce("watchdog").await {
-                    Ok(r2) if r2.ok => {
-                        let _ = self.audit.record("watchdog", "network.restored", json!({}));
+                // 1. freeze running workspaces so nothing more leaves during the window
+                let ws = self.store.list().unwrap_or_default();
+                let mut paused = Vec::new();
+                for w in &ws {
+                    if self.sandbox.state(w).await.domain == "running" && self.sandbox.suspend(w).await.is_ok() {
+                        paused.push(w.clone());
                     }
-                    Ok(r2) => {
-                        let _ = self.audit.record("watchdog", "network.restore_failed", json!({ "differences": r2.differences }));
+                }
+                // 2. restore, 3. drop conntrack state created while unfiltered
+                let restored = matches!(self.enforce("watchdog").await, Ok(r) if r.ok);
+                let flushed = connector::flush_conntrack().await;
+                if restored {
+                    for w in &paused {
+                        let _ = self.sandbox.resume(w).await;
                     }
-                    Err(e) => {
-                        let _ = self.audit.record("watchdog", "network.restore_failed", json!({ "error": e.to_string() }));
-                    }
+                    let _ =
+                        self.audit.record("watchdog", "network.restored", json!({ "paused": paused.len(), "conntrack_flushed": flushed }));
+                } else {
+                    // fail-closed: workspaces stay suspended until the ruleset is verified again
+                    let _ = self.audit.record(
+                        "watchdog",
+                        "network.restore_failed",
+                        json!({ "kept_suspended": paused.iter().map(|w| &w.name).collect::<Vec<_>>() }),
+                    );
                 }
             }
             Err(e) => {
@@ -323,9 +337,11 @@ async fn start_ws(State(app): State<Shared>, Path(name): Path<String>) -> R<Json
     }
     app.sandbox.start_network(&ws).await?;
     let probe = app.probe(&ws, "api").await?;
-    if probe.checks.iter().any(|c| c.verdict == probe::Verdict::Fail) {
-        app.audit.record("api", "workspace.start_refused", json!({ "workspace": name, "reason": "probe failed" }))?;
-        return Err(ApiError(StatusCode::CONFLICT, "active network probe found a policy violation; start refused".into()));
+    // probe.ok requires: positive control passed, no FAIL, and the local isolation
+    // checks (host TCP/UDP, other workspace) positively PASS — not merely "no failure".
+    if !probe.ok {
+        let _ = app.audit.record("api", "workspace.start_refused", json!({ "workspace": name, "reason": "probe not ok" }));
+        return Err(ApiError(StatusCode::CONFLICT, "active network probe did not confirm isolation; start refused".into()));
     }
     app.sandbox.start_vm(&ws).await?;
     app.audit.record("api", "workspace.started", json!({ "workspace": name, "probe_ok": probe.ok }))?;
@@ -380,8 +396,22 @@ async fn put_policy(State(app): State<Shared>, Path(name): Path<String>, Json(p)
     let _g = app.op_lock.lock().await;
     let old = get_ws(&app, &name).await?;
     app.store.set_policy(&name, &p)?;
-    app.audit.record("api", "policy.changed", json!({ "workspace": name, "old": old.policy, "new": p }))?;
-    let st = app.enforce("api").await?;
+    let applied = match app.enforce("api").await {
+        Ok(st) if st.ok => Ok(st),
+        Ok(st) => Err(anyhow::anyhow!("verification failed after apply: {:?}", st.differences)),
+        Err(e) => Err(e),
+    };
+    let st = match applied {
+        Ok(st) => st,
+        Err(e) => {
+            // roll back store and kernel to the previous policy
+            app.store.set_policy(&name, &old.policy)?;
+            let _ = app.enforce("api").await;
+            let _ = app.audit.record("api", "policy.change_failed", json!({ "workspace": name, "error": format!("{e:#}") }));
+            return Err(e.into());
+        }
+    };
+    let _ = app.audit.record("api", "policy.changed", json!({ "workspace": name, "old": old.policy, "new": p }));
     let ws = get_ws(&app, &name).await?;
     let probe = if app.sandbox.state(&ws).await.network_active { Some(app.probe(&ws, "api").await?) } else { None };
     Ok(Json(json!({ "static": st, "probe": probe })))

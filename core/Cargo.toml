@@ -2,6 +2,7 @@
 name = "sterile-core"
 version = "0.1.0-m1"
 edition = "2021"
+rust-version = "1.88"
 license = "Apache-2.0"
 description = "STERILE OS Core: workspace isolation, network policy enforcement and verification"
 publish = false

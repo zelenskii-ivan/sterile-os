@@ -54,7 +54,7 @@ sudo systemctl start sterile-core
 sudo rm /var/lib/sterile/api.token && sudo systemctl restart sterile-core
 ```
 
-**Сетевая политика «расхождение».** Сторож восстанавливает её сам в течение 60 с. Вручную:
+**Сетевая политика «расхождение».** Сторож восстанавливает её сам в течение 10 с (работающие VM на это время приостанавливаются). Вручную:
 ```bash
 sudo sterile-core netguard            # перезагрузить правила из config.db и сверить
 sudo sterile-core verify --workspace <имя>   # сверка + активный зонд

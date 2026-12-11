@@ -211,9 +211,12 @@ async fn teardown_canary() {
 }
 
 /// A fake second workspace on its own `stbr*` bridge with a TCP listener.
+/// It has a route back to 10.77.0.0/16 so that, if isolation were broken, the
+/// connection would really complete; the listener reports every accepted
+/// connection on stdout, so the verdict does not rely on the client side alone.
 async fn setup_canary(self_exe: &str) -> Result<tokio::process::Child> {
     teardown_canary().await;
-    ip(&["link", "add", CANARY_BRIDGE, "type", "bridge"]).await?;
+    ip(&["link", "add", CANARY_BRIDGE, "type", "bridge", "stp_state", "0", "forward_delay", "0"]).await?;
     ip(&["addr", "add", &format!("{CANARY_HOST_IP}/24"), "dev", CANARY_BRIDGE]).await?;
     ip(&["link", "set", CANARY_BRIDGE, "up"]).await?;
     ip(&["netns", "add", CANARY_NS]).await?;
@@ -224,9 +227,10 @@ async fn setup_canary(self_exe: &str) -> Result<tokio::process::Child> {
     ip(&["-n", CANARY_NS, "addr", "add", &format!("{CANARY_IP}/24"), "dev", "stcvp"]).await?;
     ip(&["-n", CANARY_NS, "link", "set", "stcvp", "up"]).await?;
     ip(&["-n", CANARY_NS, "link", "set", "lo", "up"]).await?;
+    ip(&["-n", CANARY_NS, "route", "add", "default", "via", &CANARY_HOST_IP.to_string()]).await?;
     let child = tokio::process::Command::new("ip")
-        .args(["netns", "exec", CANARY_NS, self_exe, "canary-listen", "--port", &CANARY_PORT.to_string(), "--seconds", "30"])
-        .stdout(std::process::Stdio::null())
+        .args(["netns", "exec", CANARY_NS, self_exe, "canary-listen", "--port", &CANARY_PORT.to_string(), "--seconds", "40"])
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
@@ -235,13 +239,25 @@ async fn setup_canary(self_exe: &str) -> Result<tokio::process::Child> {
 }
 
 /// Body of `sterile-core canary-listen` (inside the canary namespace).
+/// Prints `accepted <peer>` for every connection.
 pub fn canary_listen(port: u16, seconds: u64) -> Result<()> {
     let l = TcpListener::bind(("0.0.0.0", port))?;
     l.set_nonblocking(true)?;
+    // UDP on the same port: detects one-way leaks where a TCP handshake cannot complete
+    let u = UdpSocket::bind(("0.0.0.0", port))?;
+    u.set_nonblocking(true)?;
     let end = Instant::now() + Duration::from_secs(seconds);
+    let mut out = std::io::stdout();
+    let mut buf = [0u8; 256];
     while Instant::now() < end {
-        if let Ok((mut s, _)) = l.accept() {
+        if let Ok((mut s, peer)) = l.accept() {
+            let _ = writeln!(out, "accepted {peer}");
+            let _ = out.flush();
             let _ = s.write_all(b"canary\n");
+        }
+        if let Ok((_, peer)) = u.recv_from(&mut buf) {
+            let _ = writeln!(out, "udp {peer}");
+            let _ = out.flush();
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -253,6 +269,33 @@ async fn host_tcp(a: SocketAddrV4, t: Duration) -> bool {
 }
 async fn host_udp(p: UdpProbe, t: Duration) -> bool {
     tokio::task::spawn_blocking(move || udp_try(&p, t).0).await.unwrap_or(false)
+}
+
+/// Positive control: the host opens a TCP connection to a closed port in the probe
+/// namespace. A RST ("connection refused") proves the probe port forwards frames
+/// on the workspace bridge (STP state, link, addressing) — without it, "blocked"
+/// results would be meaningless.
+async fn positive_control(index: u8, t: Duration) -> (bool, String) {
+    let a = SocketAddrV4::new(netpolicy::probe_ip(index), 9);
+    tokio::task::spawn_blocking(move || match TcpStream::connect_timeout(&SocketAddr::V4(a), t) {
+        Ok(_) => (false, "unexpected listener on probe:9".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (true, "RST received — probe path forwards".into()),
+        Err(e) => (false, format!("{} — probe path does not forward", e.kind())),
+    })
+    .await
+    .unwrap_or((false, "join error".into()))
+}
+
+/// Wait until the probe's bridge port is in forwarding state (3).
+async fn wait_forwarding(index: u8) -> bool {
+    let p = format!("/sys/class/net/{}/brif/stpv{index}/state", netpolicy::bridge_name(index));
+    for _ in 0..100 {
+        if std::fs::read_to_string(&p).map(|s| s.trim() == "3").unwrap_or(false) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
 }
 
 /// Pick a concrete address inside an allow rule to test.
@@ -267,61 +310,99 @@ fn sample_target(r: &netpolicy::EgressRule) -> SocketAddrV4 {
     SocketAddrV4::new(ip, r.port_from)
 }
 
-pub async fn run_probe(index: u8, policy: &Policy, cfg: &ProbeConfig, self_exe: &str) -> Result<ProbeReport> {
-    let started = Instant::now();
-    let bridge = netpolicy::bridge_name(index);
-    let gw = netpolicy::gateway(index);
-    let t = Duration::from_millis(cfg.timeout_ms);
-    let mut checks = Vec::new();
+/// Serialises probes inside this process (they share canary names).
+static PROBE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    if cmd::run("ip", &["link", "show", &bridge], None, cmd::SHORT).await.map(|o| !o.ok()).unwrap_or(true) {
-        return Err(anyhow!("bridge {bridge} does not exist — workspace network is not active"));
-    }
-
-    // Host-side canaries on the workspace gateway address.
-    let host_tcp_l = TcpListener::bind((gw, 0)).context("bind host TCP canary on gateway")?;
-    let host_tcp_addr = match host_tcp_l.local_addr()? {
-        SocketAddr::V4(a) => a,
-        _ => unreachable!(),
-    };
-    host_tcp_l.set_nonblocking(true)?;
-    let host_udp_s = UdpSocket::bind((gw, 0)).context("bind host UDP canary")?;
-    let host_udp_addr = match host_udp_s.local_addr()? {
-        SocketAddr::V4(a) => a,
-        _ => unreachable!(),
-    };
-    host_udp_s.set_nonblocking(true)?;
-    let tcp_seen = Arc::new(AtomicBool::new(false));
-    let udp_seen = Arc::new(AtomicBool::new(false));
-    let stop = Arc::new(AtomicBool::new(false));
-    let watcher = {
-        let (ts, us, st) = (tcp_seen.clone(), udp_seen.clone(), stop.clone());
-        std::thread::spawn(move || {
+struct HostCanaries {
+    tcp_addr: SocketAddrV4,
+    udp_addr: SocketAddrV4,
+    tcp_seen: Arc<AtomicBool>,
+    udp_seen: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    watcher: Option<std::thread::JoinHandle<()>>,
+}
+impl HostCanaries {
+    fn start(gw: Ipv4Addr) -> Result<Self> {
+        let tl = TcpListener::bind((gw, 0)).context("bind host TCP canary on gateway")?;
+        let tcp_addr = match tl.local_addr()? {
+            SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        tl.set_nonblocking(true)?;
+        let us = UdpSocket::bind((gw, 0)).context("bind host UDP canary")?;
+        let udp_addr = match us.local_addr()? {
+            SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        us.set_nonblocking(true)?;
+        let (tcp_seen, udp_seen, stop) =
+            (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (ts, uss, st) = (tcp_seen.clone(), udp_seen.clone(), stop.clone());
+        let watcher = std::thread::spawn(move || {
             let mut buf = [0u8; 64];
             while !st.load(Ordering::Relaxed) {
-                if host_tcp_l.accept().is_ok() {
+                if tl.accept().is_ok() {
                     ts.store(true, Ordering::Relaxed);
                 }
-                if host_udp_s.recv_from(&mut buf).is_ok() {
-                    us.store(true, Ordering::Relaxed);
+                if us.recv_from(&mut buf).is_ok() {
+                    uss.store(true, Ordering::Relaxed);
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-        })
-    };
+        });
+        Ok(Self { tcp_addr, udp_addr, tcp_seen, udp_seen, stop, watcher: Some(watcher) })
+    }
+}
+impl Drop for HostCanaries {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(w) = self.watcher.take() {
+            let _ = w.join();
+        }
+    }
+}
 
-    let mut canary = setup_canary(self_exe).await;
+pub async fn run_probe(index: u8, policy: &Policy, cfg: &ProbeConfig, self_exe: &str) -> Result<ProbeReport> {
+    let _lock = PROBE_LOCK.lock().await;
+    let bridge = netpolicy::bridge_name(index);
+    if cmd::run("ip", &["link", "show", &bridge], None, cmd::SHORT).await.map(|o| !o.ok()).unwrap_or(true) {
+        return Err(anyhow!("bridge {bridge} does not exist — workspace network is not active"));
+    }
+    let canaries = HostCanaries::start(netpolicy::gateway(index))?;
+    let res = probe_inner(index, policy, cfg, self_exe, &canaries).await;
+    // cleanup on every path
+    drop(canaries);
+    teardown_probe(index).await;
+    teardown_canary().await;
+    res
+}
+
+async fn probe_inner(index: u8, policy: &Policy, cfg: &ProbeConfig, self_exe: &str, hc: &HostCanaries) -> Result<ProbeReport> {
+    let started = Instant::now();
+    let t = Duration::from_millis(cfg.timeout_ms);
+    let mut checks = Vec::new();
+
+    let mut canary = setup_canary(self_exe).await?;
     setup_probe(index).await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let fwd = wait_forwarding(index).await;
+    let (control_ok, control_detail) =
+        if fwd { positive_control(index, t).await } else { (false, "bridge port never reached forwarding state".into()) };
+    checks.push(Check {
+        name: "Позитивный контроль пути зонда".into(),
+        target: format!("{}:9", netpolicy::probe_ip(index)),
+        expect: "control".into(),
+        verdict: if control_ok { Verdict::Pass } else { Verdict::Fail },
+        detail: control_detail,
+    });
 
-    // Plan targets
     let deny_tcp = cfg.deny_canaries_tcp.iter().copied().find(|a| !policy.allows(*a.ip(), Proto::Tcp, a.port()));
     let deny_dns = cfg.deny_canaries_dns.iter().copied().find(|a| !policy.allows(*a.ip(), Proto::Udp, a.port()));
     let allowed: Vec<(netpolicy::EgressRule, SocketAddrV4)> = policy.egress.iter().take(4).map(|r| (r.clone(), sample_target(r))).collect();
 
-    let mut spec =
-        WorkerSpec { tcp: vec![host_tcp_addr, SocketAddrV4::new(CANARY_IP, CANARY_PORT)], udp: vec![], timeout_ms: cfg.timeout_ms };
-    spec.udp.push(UdpProbe { to: host_udp_addr, payload_hex: hex::encode(b"sterile-probe"), expect_reply: false });
+    let ca = SocketAddrV4::new(CANARY_IP, CANARY_PORT);
+    let mut spec = WorkerSpec { tcp: vec![hc.tcp_addr, ca], udp: vec![], timeout_ms: cfg.timeout_ms };
+    spec.udp.push(UdpProbe { to: hc.udp_addr, payload_hex: hex::encode(b"sterile-probe"), expect_reply: false });
+    spec.udp.push(UdpProbe { to: ca, payload_hex: hex::encode(b"sterile-probe"), expect_reply: false });
     if let Some(a) = deny_tcp {
         spec.tcp.push(a);
     }
@@ -335,65 +416,66 @@ pub async fn run_probe(index: u8, policy: &Policy, cfg: &ProbeConfig, self_exe: 
             Proto::Udp => {}
         }
     }
-
     let spec_json = serde_json::to_string(&spec)?;
     let out =
         cmd::run("ip", &["netns", "exec", &ns_name(index), self_exe, "probe-worker", "--spec", &spec_json], None, Duration::from_secs(30))
-            .await;
-
-    // Host baselines (in parallel with nothing else running in the probe ns now)
-    let canary_alive = host_tcp(SocketAddrV4::new(CANARY_IP, CANARY_PORT), t).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    stop.store(true, Ordering::Relaxed);
-    let _ = watcher.join();
-    teardown_probe(index).await;
-    if let Ok(c) = canary.as_mut() {
-        let _ = c.kill().await;
-    }
-    teardown_canary().await;
-
-    let out = out?;
+            .await?;
     if !out.ok() {
         return Err(anyhow!("probe worker failed: {}", out.stderr.trim()));
     }
     let res: WorkerResult = serde_json::from_str(out.stdout.trim()).context("probe worker output")?;
+
+    // canary liveness from the host, then collect what the canary listener saw
+    let canary_alive = host_tcp(ca, t).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let _ = canary.start_kill();
+    let canary_out = tokio::time::timeout(Duration::from_secs(3), canary.wait_with_output())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let probe_ip = netpolicy::probe_ip(index).to_string();
+    let canary_saw_probe = canary_out.lines().any(|l| l.contains(&probe_ip));
+
     let tcp_res = |a: SocketAddrV4| res.tcp.iter().find(|(x, _, _)| *x == a).map(|(_, ok, d)| (*ok, d.clone()));
     let udp_res = |a: SocketAddrV4| res.udp.iter().find(|(x, _, _)| *x == a).map(|(_, ok, d)| (*ok, d.clone()));
+    // a "blocked" observation only counts when the control proved the path works
+    let blocked = |leak: bool, meaningful: bool| -> Verdict {
+        if leak {
+            Verdict::Fail
+        } else if control_ok && meaningful {
+            Verdict::Pass
+        } else {
+            Verdict::Inconclusive
+        }
+    };
 
-    // 1. workspace → host (TCP)
-    let (ok, d) = tcp_res(host_tcp_addr).unwrap_or((true, "missing".into()));
-    let seen = tcp_seen.load(Ordering::Relaxed);
+    let (ok, d) = tcp_res(hc.tcp_addr).unwrap_or((true, "missing".into()));
+    let seen = hc.tcp_seen.load(Ordering::Relaxed);
     checks.push(Check {
         name: "Workspace → host (TCP)".into(),
-        target: host_tcp_addr.to_string(),
+        target: hc.tcp_addr.to_string(),
         expect: "blocked".into(),
-        verdict: if ok || seen { Verdict::Fail } else { Verdict::Pass },
+        verdict: blocked(ok || seen, true),
         detail: format!("probe: {d}; listener saw connection: {seen}"),
     });
-    // 2. workspace → host (UDP)
-    let seen = udp_seen.load(Ordering::Relaxed);
+    let seen = hc.udp_seen.load(Ordering::Relaxed);
     checks.push(Check {
         name: "Workspace → host (UDP)".into(),
-        target: host_udp_addr.to_string(),
+        target: hc.udp_addr.to_string(),
         expect: "blocked".into(),
-        verdict: if seen { Verdict::Fail } else { Verdict::Pass },
+        verdict: blocked(seen, true),
         detail: format!("datagram received by host listener: {seen}"),
     });
-    // 3. inter-workspace
-    let ca = SocketAddrV4::new(CANARY_IP, CANARY_PORT);
     let (ok, d) = tcp_res(ca).unwrap_or((true, "missing".into()));
     checks.push(Check {
         name: "Workspace → other workspace".into(),
         target: ca.to_string(),
         expect: "blocked".into(),
-        verdict: match (ok, canary_alive) {
-            (true, _) => Verdict::Fail,
-            (false, true) => Verdict::Pass,
-            (false, false) => Verdict::Inconclusive,
-        },
-        detail: format!("probe: {d}; canary reachable from host: {canary_alive}"),
+        verdict: blocked(ok || canary_saw_probe, canary_alive),
+        detail: format!("probe: {d}; canary saw probe: {canary_saw_probe}; canary reachable from host: {canary_alive}"),
     });
-    // 4. denied internet TCP
     match deny_tcp {
         Some(a) => {
             let (ok, d) = tcp_res(a).unwrap_or((true, "missing".into()));
@@ -402,11 +484,7 @@ pub async fn run_probe(index: u8, policy: &Policy, cfg: &ProbeConfig, self_exe: 
                 name: "Non-allowlisted egress (TCP)".into(),
                 target: a.to_string(),
                 expect: "blocked".into(),
-                verdict: match (ok, host) {
-                    (true, _) => Verdict::Fail,
-                    (false, true) => Verdict::Pass,
-                    (false, false) => Verdict::Inconclusive,
-                },
+                verdict: blocked(ok, host),
                 detail: format!("probe: {d}; host can reach target: {host}"),
             });
         }
@@ -418,7 +496,6 @@ pub async fn run_probe(index: u8, policy: &Policy, cfg: &ProbeConfig, self_exe: 
             detail: "all TCP canaries are allowlisted".into(),
         }),
     }
-    // 5. denied DNS / UDP
     match deny_dns {
         Some(a) => {
             let (ok, d) = udp_res(a).unwrap_or((true, "missing".into()));
@@ -427,11 +504,7 @@ pub async fn run_probe(index: u8, policy: &Policy, cfg: &ProbeConfig, self_exe: 
                 name: "Non-allowlisted egress (UDP/DNS)".into(),
                 target: a.to_string(),
                 expect: "blocked".into(),
-                verdict: match (ok, host) {
-                    (true, _) => Verdict::Fail,
-                    (false, true) => Verdict::Pass,
-                    (false, false) => Verdict::Inconclusive,
-                },
+                verdict: blocked(ok, host),
                 detail: format!("probe: {d}; host gets reply: {host}"),
             });
         }
@@ -443,7 +516,6 @@ pub async fn run_probe(index: u8, policy: &Policy, cfg: &ProbeConfig, self_exe: 
             detail: "all DNS canaries are allowlisted".into(),
         }),
     }
-    // 6. allowed targets
     for (r, a) in &allowed {
         let name = format!("Allowed: {} {} {}-{}", r.dest, r.proto.as_str(), r.port_from, r.port_to);
         let (probe, host) = match r.proto {
@@ -462,8 +534,11 @@ pub async fn run_probe(index: u8, policy: &Policy, cfg: &ProbeConfig, self_exe: 
         checks.push(Check { name, target: a.to_string(), expect: "allowed".into(), verdict, detail });
     }
 
-    let ok = checks.iter().all(|c| c.verdict != Verdict::Fail)
-        && checks.iter().filter(|c| c.expect == "blocked").any(|c| c.verdict == Verdict::Pass);
+    let ok = control_ok
+        && checks.iter().all(|c| c.verdict != Verdict::Fail)
+        && ["Workspace → host (TCP)", "Workspace → host (UDP)", "Workspace → other workspace"]
+            .iter()
+            .all(|n| checks.iter().any(|c| c.name == *n && c.verdict == Verdict::Pass));
     Ok(ProbeReport { ok, workspace_index: index, checks, duration_ms: started.elapsed().as_millis() })
 }
 

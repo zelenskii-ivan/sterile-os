@@ -41,7 +41,7 @@ enum Cmd {
         #[arg(long, default_value = "9.9.9.9")]
         dns_resolver: std::net::Ipv4Addr,
         /// Seconds between static ruleset verifications.
-        #[arg(long, default_value_t = 60)]
+        #[arg(long, default_value_t = 10)]
         watchdog_secs: u64,
     },
     /// Load the stored ruleset into the kernel (boot, before libvirtd). Deny-all if store is empty.
@@ -139,6 +139,12 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         _ => {}
+    }
+
+    if matches!(cli.cmd, Cmd::Netguard) {
+        // Fail-closed even if the databases are corrupt/locked/unreadable:
+        // the deny-all table goes in before anything else is attempted.
+        connector::apply(&[]).await.context("netguard: deny-all baseline")?;
     }
 
     tracing_subscriber::fmt()

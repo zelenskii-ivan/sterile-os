@@ -25,6 +25,17 @@ pub async fn apply(workspaces: &[WorkspaceNet]) -> Result<()> {
     Ok(())
 }
 
+/// Remove conntrack entries of STERILE subnets (both directions). Returns false if
+/// the `conntrack` tool is unavailable — reported in the audit, never silently.
+pub async fn flush_conntrack() -> bool {
+    if cmd::which("conntrack").is_none() {
+        return false;
+    }
+    let a = cmd::run("conntrack", &["-D", "-s", "10.77.0.0/16"], None, cmd::SHORT).await.is_ok();
+    let b = cmd::run("conntrack", &["-D", "-d", "10.77.0.0/16"], None, cmd::SHORT).await.is_ok();
+    a && b
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StaticReport {
     pub ok: bool,
@@ -53,7 +64,13 @@ fn normalize(v: &Value) -> Vec<String> {
     let items = v.get("nftables").and_then(|x| x.as_array()).cloned().unwrap_or_default();
     for it in items {
         let Some(obj) = it.as_object() else { continue };
-        if let Some(c) = obj.get("chain") {
+        if obj.contains_key("metainfo") {
+            continue;
+        }
+        if let Some(t) = obj.get("table") {
+            // flags matter: `flags dormant` disables every base chain of the table
+            out.push(format!("table flags={}", t.get("flags").map(|f| f.to_string()).unwrap_or_else(|| "-".into())));
+        } else if let Some(c) = obj.get("chain") {
             out.push(format!(
                 "chain {} type={} hook={} prio={} policy={}",
                 c["name"].as_str().unwrap_or("?"),
@@ -66,14 +83,9 @@ fn normalize(v: &Value) -> Vec<String> {
             let mut expr = r.get("expr").cloned().unwrap_or(Value::Null);
             zero_counters(&mut expr);
             out.push(format!("rule {} {}", r["chain"].as_str().unwrap_or("?"), expr));
-        } else if obj.contains_key("set")
-            || obj.contains_key("map")
-            || obj.contains_key("element")
-            || obj.contains_key("flowtable")
-            || obj.contains_key("ct helper")
-            || obj.contains_key("counter")
-        {
-            // we never create named objects; their presence means tampering
+        } else {
+            // default-deny: we create only a table, chains and rules; anything else
+            // (sets, maps, quotas, ct objects, flowtables, …) is reported as tampering
             out.push(format!("unexpected-object {}", Value::Object(obj.clone())));
         }
     }
@@ -175,6 +187,13 @@ mod tests {
             {"rule":{"family":"inet","table":"sterile_expect","chain":"ws0","handle":3,"expr":[{"counter":{"packets":0,"bytes":0}},{"drop":null}]}}]});
         assert_eq!(normalize(&a), normalize(&b));
         assert_eq!(drop_counters(&a), vec![("ws0".to_string(), 5)]);
+    }
+
+    #[test]
+    fn dormant_table_is_a_difference() {
+        let a = json!({"nftables":[{"table":{"family":"inet","name":"sterile","handle":1}}]});
+        let b = json!({"nftables":[{"table":{"family":"inet","name":"sterile","handle":1,"flags":["dormant"]}}]});
+        assert_ne!(normalize(&a), normalize(&b));
     }
 
     #[test]

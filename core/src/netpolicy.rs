@@ -206,9 +206,25 @@ pub fn render_table(table: &str, workspaces: &[WorkspaceNet]) -> String {
     s.push_str("  chain input {\n    type filter hook input priority -50; policy accept;\n");
     let _ = writeln!(s, "    iifname \"{BRIDGE_PREFIX}*\" jump ws_input");
     s.push_str("  }\n");
-    s.push_str(
-        "  chain ws_input {\n    ct state established,related accept\n    udp sport 68 udp dport 67 accept\n    counter drop\n  }\n",
-    );
+    s.push_str("  chain ws_input {\n");
+    for w in &ws {
+        let _ = writeln!(s, "    iifname \"{}\" jump ws{}_in", bridge_name(w.index), w.index);
+    }
+    // probe canary ("fake other workspace"): only replies to host-initiated flows, own subnet only
+    let _ = writeln!(s, "    iifname \"{BRIDGE_PREFIX}canary\" ip saddr 10.77.251.0/24 ct state established accept");
+    s.push_str("    counter drop\n  }\n");
+    // Per-workspace host input: anti-spoofing BEFORE conntrack, so a guest cannot
+    // forge packets into the host's own flows (conntrack tuples ignore interfaces).
+    for w in &ws {
+        let _ = writeln!(s, "  chain ws{}_in {{", w.index);
+        s.push_str("    meta nfproto ipv6 drop\n");
+        // DHCPDISCOVER/REQUEST before the guest has an address
+        s.push_str("    ip saddr 0.0.0.0 ip daddr 255.255.255.255 udp sport 68 udp dport 67 accept\n");
+        let _ = writeln!(s, "    ip saddr != {} drop", subnet(w.index));
+        let _ = writeln!(s, "    ip daddr {{ {}, 255.255.255.255 }} udp sport 68 udp dport 67 accept", gateway(w.index));
+        s.push_str("    ct state established accept\n");
+        s.push_str("    counter drop\n  }\n");
+    }
 
     // --- NAT for allowed egress --------------------------------------------
     s.push_str("  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n");
@@ -282,7 +298,7 @@ mod tests {
         assert!(t.contains("iifname \"stbr0\" jump ws0"));
         assert!(t.contains("ip daddr 203.0.113.0/24 tcp dport 443 accept"));
         // every workspace chain and dispatcher ends with a drop
-        for chain in ["ws_egress", "ws0", "ws_ingress", "ws_input"] {
+        for chain in ["ws_egress", "ws0", "ws_ingress", "ws_input", "ws0_in"] {
             let start = t.find(&format!("chain {chain} {{")).unwrap();
             let body = &t[start..start + t[start..].find("  }").unwrap()];
             assert!(body.trim_end().ends_with("counter drop"), "{chain} must end with drop:\n{body}");

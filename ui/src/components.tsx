@@ -70,7 +70,7 @@ export function ProbeView({ r, at }: { r: ProbeReport; at?: string }) {
             <tr key={i}>
               <td>{c.name}</td>
               <td className="mono">{c.target}</td>
-              <td>{c.expect === "blocked" ? "заблокировано" : "разрешено"}</td>
+              <td>{c.expect === "blocked" ? "заблокировано" : c.expect === "control" ? "контроль пути" : "разрешено"}</td>
               <td><Badge tone={verdictTone(c.verdict)}>{verdictLabel[c.verdict]}</Badge></td>
               <td className="mono small">{c.detail}</td>
             </tr>

@@ -7,7 +7,8 @@
 # Target: Debian 13 (trixie), x86-64 with hardware virtualisation.
 # Run from the unpacked release directory:   sudo ./install.sh
 # Non-interactive:  sudo ./install.sh --profile standard --yes
-#                   sudo ./install.sh --profile offline --image /path/debian-13-genericcloud-amd64.qcow2 --yes
+#                   sudo ./install.sh --profile offline --image /path/debian-13-genericcloud-amd64.qcow2 \
+#                        --sha512 <значение из SHA512SUMS Debian> --yes
 set -euo pipefail
 
 VERSION=0.1.0-m1
@@ -15,12 +16,13 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 IMG_DIR=/var/lib/libvirt/images/sterile
 IMG_URL_BASE=https://cloud.debian.org/images/cloud/trixie/latest
 IMG_NAME=debian-13-genericcloud-amd64.qcow2
-PROFILE=""; ASSUME_YES=0; LOCAL_IMAGE=""
+PROFILE=""; ASSUME_YES=0; LOCAL_IMAGE=""; LOCAL_SHA512=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --profile) PROFILE=$2; shift 2 ;;
     --image) LOCAL_IMAGE=$2; shift 2 ;;
+    --sha512) LOCAL_SHA512=$2; shift 2 ;;
     --yes|-y) ASSUME_YES=1; shift ;;
     -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "unknown option $1"; exit 2 ;;
@@ -137,9 +139,18 @@ if [ "$PROFILE" = "standard" ]; then
   (cd "$TMP" && grep " $IMG_NAME\$" SHA512SUMS | sha512sum -c -) || { echo "Контрольная сумма образа НЕ совпала — установка прервана."; exit 1; }
   install -m 0444 "$TMP/$IMG_NAME" "$DEST"; rm -rf "$TMP"
 else
+  ACTUAL=$(sha512sum "$LOCAL_IMAGE" | cut -d' ' -f1)
+  if [ -z "$LOCAL_SHA512" ]; then
+    [ "$ASSUME_YES" -eq 1 ] && { echo "Для offline-профиля нужен --sha512 (значение из SHA512SUMS Debian)."; exit 1; }
+    echo "SHA-512 файла: $ACTUAL"; read -rp "Вставьте опубликованное значение SHA-512 для сверки: " LOCAL_SHA512
+  fi
+  [ "$ACTUAL" = "$LOCAL_SHA512" ] || { echo "SHA-512 не совпадает — установка прервана."; exit 1; }
   install -m 0444 "$LOCAL_IMAGE" "$DEST"
-  echo "Образ взят из $LOCAL_IMAGE. SHA-512: $(sha512sum "$DEST" | cut -d' ' -f1)"
-  echo "Сверьте его с опубликованным значением на cloud.debian.org."
+fi
+# The base image must be a standalone qcow2: a backing file could point QEMU at host files.
+INFO=$(qemu-img info --output=json "$DEST")
+if ! echo "$INFO" | grep -q '"format": "qcow2"' || echo "$INFO" | grep -q '"backing-filename"'; then
+  rm -f "$DEST"; echo "Базовый образ отклонён: нужен самостоятельный qcow2 без backing-файла."; exit 1
 fi
 qemu-img info "$DEST" | head -3
 

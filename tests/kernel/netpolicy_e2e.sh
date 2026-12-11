@@ -68,7 +68,7 @@ if ip -br addr | grep -qE ' (203\.0\.113\.|192\.168\.50\.|10\.77\.)'; then
 fi
 say "Topology"
 echo 1 > /proc/sys/net/ipv4/ip_forward
-ip link add stbr0 type bridge && ip addr add 10.77.0.1/24 dev stbr0 && ip link set stbr0 up
+ip link add stbr0 type bridge stp_state 0 forward_delay 0 && ip addr add 10.77.0.1/24 dev stbr0 && ip link set stbr0 up
 ip netns add stguest
 ip link add stgv type veth peer name stgvp
 ip link set stgvp netns stguest; ip link set stgv master stbr0; ip link set stgv up
@@ -175,6 +175,64 @@ if echo "$TOUT" | grep -q '"verdict": "fail"'; then ok "active probe reports the
 "$BIN" --data-dir "$D" netguard >/dev/null 2>&1
 expect_tcp stguest 203.0.113.2 8443 block "after restore"
 "$BIN" --data-dir "$D" verify >/dev/null 2>&1 && ok "static verify OK after restore" || bad "restore"
+
+say "Regression (review #4): guest cannot forge packets into the host's own UDP flows"
+python3 - <<'PY' &
+import socket
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("203.0.113.1",40000)); s.connect(("203.0.113.2",53))
+s.send(b"q"); s.settimeout(6)
+got=b""
+try:
+    while True:
+        d=s.recv(100); got+=d
+except Exception: pass
+open("/tmp/sterile-e2e-spoof","wb").write(got)
+PY
+SPID=$!; sleep 1
+ip netns exec stguest python3 - <<'PY'
+import socket,struct
+def csum(b):
+    if len(b)%2: b+=b"\0"
+    s=sum(struct.unpack("!%dH"%(len(b)//2),b)); s=(s>>16)+(s&0xffff); s+=s>>16; return ~s&0xffff
+src,dst=socket.inet_aton("203.0.113.2"),socket.inet_aton("203.0.113.1")
+data=b"FORGED-BY-GUEST"; udp=struct.pack("!HHHH",53,40000,8+len(data),0)+data
+ip=struct.pack("!BBHHHBBH4s4s",0x45,0,20+len(udp),1,0,64,17,0,src,dst); ip=ip[:10]+struct.pack("!H",csum(ip))+ip[12:]
+r=socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_RAW)
+for _ in range(5): r.sendto(ip+udp,("203.0.113.1",0))
+PY
+wait $SPID
+grep -q FORGED /tmp/sterile-e2e-spoof 2>/dev/null && bad "forged packet reached host socket" || ok "forged reply into host flow dropped"
+rm -f /tmp/sterile-e2e-spoof
+
+say "Regression (review #1): dormant table is detected and repaired"
+nft add table inet sterile '{ flags dormant; }'
+expect_tcp stguest 203.0.113.2 8443 allow "dormant table really disables filtering"
+"$BIN" --data-dir "$D" verify >/dev/null 2>&1 && bad "static verify missed dormant flag" || ok "static verify detects dormant flag"
+"$BIN" --data-dir "$D" netguard >/dev/null 2>&1
+expect_tcp stguest 203.0.113.2 8443 block "after netguard restore"
+
+say "Regression (review #2, #3): STP-enabled bridge and canary detection"
+ip link set stbr0 type bridge stp_state 1 forward_delay 200
+nft insert rule inet sterile ws0 accept
+TOUT=$("$BIN" --data-dir "$D" verify --workspace e2e --deny-tcp 203.0.113.2:8443 --deny-dns 203.0.113.2:53 2>&1)
+echo "$TOUT" | python3 -c '
+import sys,json
+t=sys.stdin.read(); d=json.JSONDecoder(); objs=[]; i=0
+while True:
+    j=t.find("{",i)
+    if j<0: break
+    try: o,n=d.raw_decode(t[j:]); objs.append(o); i=j+n
+    except Exception: i=j+1
+pr=[o for o in objs if "checks" in o][0]
+v={c["name"]:c["verdict"] for c in pr["checks"]}
+print("   ", v)
+assert pr["ok"] is False
+assert v["Позитивный контроль пути зонда"]=="pass", "control must pass once STP port forwards"
+assert v["Workspace → other workspace"]=="fail", "canary must detect inter-workspace leak"
+assert v["Non-allowlisted egress (TCP)"]=="fail"
+' && ok "probe on STP bridge: control passes, leaks reported as FAIL (incl. other workspace)" || bad "probe on STP bridge"
+ip link set stbr0 type bridge stp_state 0; ip link set stbr0 type bridge forward_delay 0
+"$BIN" --data-dir "$D" netguard >/dev/null 2>&1
 
 say "Audit chain"
 "$BIN" --data-dir "$D" audit-verify >/dev/null 2>&1 && ok "audit hash chain intact" || bad "audit chain"

@@ -52,7 +52,7 @@ pub fn network_xml(ws: &WorkspaceRec, resolver: std::net::Ipv4Addr) -> String {
         r#"<network xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0'>
   <name>{name}</name>
   <forward mode='open'/>
-  <bridge name='{br}' stp='on' delay='0'/>
+  <bridge name='{br}' stp='off' delay='0'/>
   <dns enable='no'/>
   <ip address='{gw}' netmask='255.255.255.0'>
     <dhcp>
@@ -254,6 +254,13 @@ impl Sandbox {
         Ok(())
     }
 
+    pub async fn suspend(&self, ws: &WorkspaceRec) -> Result<()> {
+        virsh(&["suspend", &dom_name(&ws.name)]).await.map(|_| ())
+    }
+    pub async fn resume(&self, ws: &WorkspaceRec) -> Result<()> {
+        virsh(&["resume", &dom_name(&ws.name)]).await.map(|_| ())
+    }
+
     /// Remove everything: VM, snapshots metadata, network, disk, seed.
     pub async fn destroy(&self, ws: &WorkspaceRec) -> Result<()> {
         let n = dom_name(&ws.name);
@@ -312,7 +319,7 @@ mod tests {
         let x = network_xml(&ws(), "9.9.9.9".parse().unwrap());
         assert!(x.contains("<forward mode='open'/>"));
         assert!(x.contains("<dns enable='no'/>"));
-        assert!(x.contains("<bridge name='stbr3'"));
+        assert!(x.contains("<bridge name='stbr3' stp='off'"), "STP must be off: it delays port forwarding and voids the probe");
         assert!(x.contains("10.77.3.1"));
         assert!(!x.contains("<ip family='ipv6'"));
     }
