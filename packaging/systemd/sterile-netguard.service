@@ -1,0 +1,16 @@
+[Unit]
+Description=STERILE network guard (load and verify workspace firewall before any VM network exists)
+Documentation=file:///usr/share/doc/sterile/ARCHITECTURE.md
+DefaultDependencies=no
+After=local-fs.target
+Wants=network-pre.target
+Before=network-pre.target libvirtd.service virtqemud.service virtnetworkd.service sterile-core.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/sterile-core netguard
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

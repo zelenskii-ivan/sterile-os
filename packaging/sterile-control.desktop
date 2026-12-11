@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=STERILE Control Center
+Comment=Isolated workspaces, network policy and audit
+Exec=sterile-control
+Icon=security-high
+Terminal=false
+Categories=System;Security;

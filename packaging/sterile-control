@@ -1,0 +1,17 @@
+#!/bin/sh
+# Open STERILE Control Center in the default browser.
+# The access token is passed in the URL fragment (#…), which browsers never send
+# to the server; the page moves it to sessionStorage and clears the address bar.
+set -eu
+TOKEN_FILE=/var/lib/sterile/api.token
+URL=http://127.0.0.1:8737/
+if ! TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null); then
+  echo "Нет доступа к $TOKEN_FILE." >&2
+  echo "Пользователь должен входить в группу 'sterile' (sudo usermod -aG sterile \$USER, затем перелогиниться)." >&2
+  exit 1
+fi
+if ! systemctl is-active --quiet sterile-core; then
+  echo "Служба sterile-core не запущена: sudo systemctl start sterile-core" >&2
+  exit 1
+fi
+exec xdg-open "${URL}#token=${TOKEN}"

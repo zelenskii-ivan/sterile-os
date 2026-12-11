@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: fmt
+        run: cd core && cargo fmt --check
+      - name: clippy
+        run: cd core && cargo clippy --all-targets --locked -- -D warnings
+      - name: unit tests
+        run: cd core && cargo test --locked
+      - name: release build
+        run: cd core && cargo build --release --locked
+      - name: kernel e2e (network policy, real nftables + netns)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q nftables iproute2 netcat-openbsd
+          sudo tests/kernel/netpolicy_e2e.sh core/target/release/sterile-core
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sterile-core
+          path: core/target/release/sterile-core
+
+  ui:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cd ui && npm ci --no-audit --no-fund && npm run build
+      - name: no external URLs in bundle
+        run: |
+          if grep -rhoE 'https?://[a-zA-Z0-9./-]+' ui/dist | grep -vE '^https?://(www\.w3\.org|react\.dev)' ; then
+            echo "external URL found in UI bundle"; exit 1; fi

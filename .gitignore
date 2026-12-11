@@ -1,0 +1,10 @@
+core/target/
+ui/node_modules/
+ui/dist/
+dist/
+*.qcow2
+*.iso
+api.token
+*.db
+*.db-wal
+*.db-shm

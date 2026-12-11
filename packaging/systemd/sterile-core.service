@@ -1,0 +1,29 @@
+[Unit]
+Description=STERILE Core (workspace isolation, network policy, Control Center API)
+Documentation=file:///usr/share/doc/sterile/ARCHITECTURE.md
+Requires=sterile-netguard.service
+After=sterile-netguard.service libvirtd.service virtqemud.service virtnetworkd.service network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/sterile-core serve --port 8737 --ui-dir /usr/share/sterile/ui
+Restart=on-failure
+RestartSec=3
+UMask=0077
+# Hardening (validated set for v0.1; tighten further per docs/THREAT_MODEL.md)
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+PrivateTmp=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
