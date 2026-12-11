@@ -66,6 +66,11 @@ PY
 if ip -br addr | grep -qE ' (203\.0\.113\.|192\.168\.50\.|10\.77\.)'; then
   echo "host already uses 203.0.113.0/24, 192.168.50.0/24 or 10.77.0.0/16 — test topology would be ambiguous"; exit 2
 fi
+if command -v iptables >/dev/null && iptables -S FORWARD 2>/dev/null | grep -q '^-P FORWARD DROP'; then
+  echo "iptables FORWARD policy is DROP (typically Docker). It blocks all forwarded traffic, so"
+  echo "allowlisted targets cannot be reached and leak tests cannot leak. Run on a host without"
+  echo "it, or temporarily: iptables -P FORWARD ACCEPT"; exit 2
+fi
 say "Topology"
 echo 1 > /proc/sys/net/ipv4/ip_forward
 ip link add stbr0 type bridge stp_state 0 forward_delay 0 && ip addr add 10.77.0.1/24 dev stbr0 && ip link set stbr0 up

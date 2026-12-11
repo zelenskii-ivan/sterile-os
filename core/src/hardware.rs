@@ -182,6 +182,23 @@ pub async fn collect() -> HwReport {
         protects: "Сетевая политика сред (Connector)",
     });
 
+    // Foreign FORWARD DROP (Docker) makes every allow rule ineffective (fail-closed).
+    let fwd_drop = match tool("iptables", &["-S", "FORWARD"]).await {
+        Some(first) => first.contains("-P FORWARD DROP"),
+        None => false,
+    };
+    checks.push(HwCheck {
+        id: "foreign-forward",
+        title: "Чужая политика FORWARD (iptables)",
+        status: if fwd_drop { Status::Warn } else { Status::Ok },
+        detail: if fwd_drop {
+            "FORWARD DROP (обычно Docker): разрешённый доступ сред работать не будет, см. LIMITATIONS".into()
+        } else {
+            "не мешает".into()
+        },
+        protects: "Работа allowlist сред",
+    });
+
     let virsh = tool("virsh", &["-c", "qemu:///system", "version", "--daemon"]).await;
     checks.push(HwCheck {
         id: "libvirt",

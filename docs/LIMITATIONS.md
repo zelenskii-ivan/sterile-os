@@ -14,6 +14,12 @@
 - Воспроизводимость сборки проверена только в одной среде (см. ACCEPTANCE).
 
 ## Функциональные ограничения
+- **Docker и другие firewall на хосте.** Docker ставит политику iptables `FORWARD DROP`.
+  Запреты STERILE от этого не ослабевают, но разрешённый allowlist перестаёт работать:
+  среда остаётся без сети. Активный зонд показывает это как FAIL «host CAN reach it → rule
+  not effective» (обнаружено в CI на GitHub-раннере). Решение для такого хоста — правило
+  `iptables -I DOCKER-USER -i stbr+ -j ACCEPT` и `-o stbr+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT`
+  (фильтрацию при этом по-прежнему выполняет таблица `inet sterile`).
 - **IPv6** из сред полностью запрещён; поддержки IPv6-allowlist нет.
 - **DNS**: DNS-сервер libvirt выключен (защита от DNS-туннелей). Гостю по DHCP выдаётся
   резолвер 9.9.9.9, но доступ к нему нужно явно разрешить (пресет «DNS через Quad9»).

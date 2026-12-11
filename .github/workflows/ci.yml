@@ -26,6 +26,12 @@ jobs:
       - name: kernel e2e (network policy, real nftables + netns)
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q nftables iproute2 netcat-openbsd
+          echo "--- forwarding rules outside STERILE (diagnostics) ---"
+          sudo iptables -S FORWARD || true
+          # GitHub runners ship Docker, which sets the iptables FORWARD policy to DROP.
+          # That blocks all allowlisted traffic (fail-closed, see docs/LIMITATIONS.md);
+          # the e2e topology needs plain forwarding, so open it for this disposable VM only.
+          sudo iptables -P FORWARD ACCEPT
           sudo tests/kernel/netpolicy_e2e.sh core/target/release/sterile-core
       - uses: actions/upload-artifact@v4
         with:
