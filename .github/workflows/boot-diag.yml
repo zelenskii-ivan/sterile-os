@@ -16,6 +16,7 @@ jobs:
           curl -sfL -o img.qcow2 https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
           qemu-img info img.qcow2 | head -5; grep -m1 -o 'model name.*' /proc/cpuinfo; uname -r
       - name: variants
+        shell: bash {0}
         run: |
           run() { name=$1; shift
             qemu-img create -q -f qcow2 -F qcow2 -b img.qcow2 o.qcow2
