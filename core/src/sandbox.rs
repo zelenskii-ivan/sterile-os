@@ -92,7 +92,7 @@ pub fn domain_xml(ws: &WorkspaceRec, disk: &Path, seed: &Path) -> String {
   <vcpu placement='static'>{vcpus}</vcpu>
   <os><type arch='x86_64' machine='q35'>hvm</type><boot dev='hd'/></os>
   <features><acpi/><apic/><vmport state='off'/></features>
-  <cpu mode='host-model'/>
+  <cpu mode='host-passthrough' migratable='on'/>
   <clock offset='utc'/>
   <on_poweroff>destroy</on_poweroff>
   <on_reboot>restart</on_reboot>
