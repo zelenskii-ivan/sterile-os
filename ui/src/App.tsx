@@ -16,10 +16,13 @@ const NAV: { id: string; label: string }[] = [
 ];
 
 export default function App() {
-  const [token, setTok] = useState<string | null>(() => initToken());
+  const [token, setTok] = useState<string | null>(null);
+  const [ready, setReady] = useState(false);
+  useEffect(() => { void initToken().then((t) => { setTok(t); setReady(true); }); }, []);
   const [page, setPage] = useState(() => (location.search.match(/p=(\w+)/)?.[1] ?? "dashboard"));
   useEffect(() => { document.title = `STERILE · ${NAV.find((n) => n.id === page)?.label ?? ""}`; }, [page]);
 
+  if (!ready) return null;
   if (!token) return <Login onToken={(t) => { setToken(t); setTok(t); }} />;
 
   return (
@@ -54,7 +57,7 @@ function Login({ onToken }: { onToken: (t: string) => void }) {
     <div className="login">
       <div className="panel">
         <div className="brand"><span className="mark" />STERILE<small>Control Center</small></div>
-        <p>Откройте панель командой <span className="mono">sterile-control</span> — она подставит токен доступа автоматически.</p>
+        <p>Откройте панель командой <span className="mono">sterile-control</span> или из меню приложений — вход произойдёт автоматически по одноразовому тикету.</p>
         <p className="muted small">Или вставьте токен из <span className="mono">/var/lib/sterile/api.token</span> (доступен группе sterile):</p>
         <form className="row" onSubmit={(e) => { e.preventDefault(); if (t.trim()) onToken(t); }}>
           <input className="mono" style={{ flex: 1 }} value={t} onChange={(e) => setT(e.target.value)} placeholder="токен" autoComplete="off" />

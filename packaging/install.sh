@@ -30,7 +30,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$(id -u)" -eq 0 ] || { echo "Запустите через sudo."; exit 1; }
-for f in bin/sterile-core ui/index.html systemd/sterile-core.service systemd/sterile-netguard.service sterile-control; do
+for f in bin/sterile-core ui/index.html systemd/sterile-core.service systemd/sterile-netguard.service sterile-control libvirt-hook-network; do
   [ -e "$HERE/$f" ] || { echo "В каталоге релиза нет $f — запускайте install.sh из распакованного архива (make dist)."; exit 1; }
 done
 
@@ -91,7 +91,7 @@ echo
 bold "Шаг 2 из 2: подтверждение конфигурации"
 cat <<EOF
   Профиль:               $PROFILE
-  Пакеты Debian:         libvirt-daemon-system dnsmasq-base qemu-system-x86 qemu-utils genisoimage nftables conntrack iproute2 openssl apparmor curl xdg-utils
+  Пакеты Debian:         libvirt-daemon-system dnsmasq-base qemu-system-x86 qemu-utils genisoimage nftables conntrack ebtables iproute2 openssl apparmor curl xdg-utils
   Будет установлено:     /usr/bin/sterile-core, /usr/bin/sterile-control, /usr/share/sterile/ui
   Службы:                sterile-netguard (до libvirt), sterile-core (API на 127.0.0.1:8737)
   Данные:                /var/lib/sterile (root:sterile, 0750) — БД, аудит, токен
@@ -110,7 +110,7 @@ step() { printf '\n→ %s\n' "$*"; }
 step "Установка системных пакетов"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q --no-install-recommends libvirt-daemon-system dnsmasq-base qemu-system-x86 qemu-utils genisoimage nftables conntrack iproute2 openssl apparmor curl ca-certificates xdg-utils
+apt-get install -y -q --no-install-recommends libvirt-daemon-system dnsmasq-base qemu-system-x86 qemu-utils genisoimage nftables conntrack ebtables iproute2 openssl apparmor curl ca-certificates xdg-utils
 
 step "Группа и каталоги"
 getent group sterile >/dev/null || groupadd --system sterile
@@ -124,10 +124,23 @@ install -m 0755 "$HERE/sterile-control" /usr/bin/sterile-control
 rm -rf /usr/share/sterile/ui && install -d /usr/share/sterile && cp -r "$HERE/ui" /usr/share/sterile/ui
 install -m 0644 "$HERE/systemd/sterile-netguard.service" "$HERE/systemd/sterile-core.service" /etc/systemd/system/
 install -m 0644 "$HERE/sterile-control.desktop" /usr/share/applications/sterile-control.desktop
+install -d /etc/libvirt/hooks
+if [ -e /etc/libvirt/hooks/network ] && ! grep -q "installed by STERILE OS" /etc/libvirt/hooks/network; then
+  echo "ВНИМАНИЕ: /etc/libvirt/hooks/network уже существует и не принадлежит STERILE — не трогаю его."
+  echo "Без хука сеть среды может быть запущена вручную в обход проверки правил (см. LIMITATIONS)."
+else
+  install -m 0755 "$HERE/libvirt-hook-network" /etc/libvirt/hooks/network
+fi
 install -d /usr/share/doc/sterile && cp -r "$HERE/docs/." /usr/share/doc/sterile/ 2>/dev/null || true
 
 step "Параметры ядра"
-echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/60-sterile.conf
+cat > /etc/sysctl.d/60-sterile.conf <<'SYSCTL'
+net.ipv4.ip_forward = 1
+# answer ARP only for addresses on the receiving interface: guests cannot discover
+# host LAN/VPN addresses through their bridge (REVIEW-001 #13)
+net.ipv4.conf.all.arp_ignore = 1
+net.ipv4.conf.all.arp_announce = 2
+SYSCTL
 sysctl -q -p /etc/sysctl.d/60-sterile.conf
 
 step "Базовый образ среды"
@@ -156,7 +169,8 @@ qemu-img info "$DEST" | head -3
 
 step "Запуск служб"
 systemctl daemon-reload
-systemctl enable --now libvirtd >/dev/null 2>&1 || true
+systemctl enable libvirtd >/dev/null 2>&1 || true
+systemctl restart libvirtd   # picks up the network hook
 systemctl enable --now sterile-netguard.service sterile-core.service
 sleep 2
 

@@ -184,6 +184,9 @@ fn ns_name(index: u8) -> String {
 
 async fn teardown_probe(index: u8) {
     ip_quiet(&["link", "del", &format!("stpv{index}")]).await;
+    // each probe veth has a fresh random MAC: drop the host's cached entry for the probe
+    // address, otherwise the next probe's positive control talks to a stale MAC
+    ip_quiet(&["neigh", "del", &netpolicy::probe_ip(index).to_string(), "dev", &netpolicy::bridge_name(index)]).await;
     ip_quiet(&["netns", "del", &ns_name(index)]).await;
 }
 
@@ -214,6 +217,10 @@ async fn setup_probe(index: u8) -> Result<()> {
     ip(&["-n", &ns, "link", "set", "lo", "up"]).await?;
     ip(&["-n", &ns, "link", "set", "eth0", "up"]).await?;
     ip(&["-n", &ns, "route", "add", "default", "via", &netpolicy::gateway(index).to_string()]).await?;
+    // static ARP for the gateway: a running guest cannot redirect probe traffic (REVIEW-001 #6)
+    let brmac = std::fs::read_to_string(format!("/sys/class/net/{}/address", netpolicy::bridge_name(index))).context("bridge MAC")?;
+    ip(&["-n", &ns, "neigh", "replace", &netpolicy::gateway(index).to_string(), "lladdr", brmac.trim(), "dev", "eth0", "nud", "permanent"])
+        .await?;
     Ok(())
 }
 

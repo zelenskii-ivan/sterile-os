@@ -1,10 +1,12 @@
 #!/bin/sh
 # Open STERILE Control Center in the default browser.
-# The access token is passed in the URL fragment (#…), which browsers never send
-# to the server; the page moves it to sessionStorage and clears the address bar.
+# The long-lived installation token never leaves this script's memory: it is sent
+# to the local API on curl's stdin (not argv) in exchange for a single-use ticket
+# valid 60 s. Only that ticket appears in the browser's command line and history;
+# the page redeems it immediately for a session token kept in sessionStorage.
 set -eu
 TOKEN_FILE=/var/lib/sterile/api.token
-URL=http://127.0.0.1:8737/
+API=http://127.0.0.1:8737
 if ! TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null); then
   echo "Нет доступа к $TOKEN_FILE." >&2
   echo "Пользователь должен входить в группу 'sterile' (sudo usermod -aG sterile \$USER, затем перелогиниться)." >&2
@@ -14,4 +16,9 @@ if ! systemctl is-active --quiet sterile-core; then
   echo "Служба sterile-core не запущена: sudo systemctl start sterile-core" >&2
   exit 1
 fi
-exec xdg-open "${URL}#token=${TOKEN}"
+RESP=$(printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -fsS -X POST -H @- "$API/api/session/ticket") || {
+  echo "Не удалось получить одноразовый тикет у sterile-core." >&2; exit 1; }
+unset TOKEN
+TICKET=$(printf '%s' "$RESP" | sed -n 's/.*"ticket":"\([0-9a-f]*\)".*/\1/p')
+[ -n "$TICKET" ] || { echo "Неожиданный ответ API." >&2; exit 1; }
+exec xdg-open "$API/#ticket=$TICKET"

@@ -36,7 +36,7 @@ dist: core ui
 	cp core/target/release/sterile-core dist/$(NAME)/bin/
 	cp -r ui/dist dist/$(NAME)/ui
 	cp packaging/systemd/*.service dist/$(NAME)/systemd/
-	cp packaging/install.sh packaging/sterile-control packaging/sterile-control.desktop dist/$(NAME)/
+	cp packaging/install.sh packaging/sterile-control packaging/sterile-control.desktop packaging/libvirt-hook-network dist/$(NAME)/
 	cp -r docs dist/$(NAME)/docs
 	cp README.md LICENSE dist/$(NAME)/
 	chmod 0755 dist/$(NAME)/install.sh dist/$(NAME)/sterile-control dist/$(NAME)/bin/sterile-core

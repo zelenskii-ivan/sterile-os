@@ -164,6 +164,13 @@ def main():
     code, out = g.rc("(resolvectl dns 2>/dev/null; grep nameserver /etc/resolv.conf) | tr '\\n' ' '")
     check("Guest resolver is the allowlisted 9.9.9.9 (from DHCP)", "9.9.9.9" in out, out.strip()[-80:])
     code, out = g.rc("ls /dev/vd* /dev/sr* 2>/dev/null | tr '\\n' ' '; ls /sys/bus/usb/devices 2>/dev/null | wc -l")
+    code, out = g.rc("sudo ip addr add 10.77.0.99/24 dev $(ip -o -4 route show default | awk '{print $5}'); "
+                     "curl -s -o /dev/null -m 6 --interface 10.77.0.99 https://1.1.1.1/; echo curl=$?; "
+                     "sudo ip addr del 10.77.0.99/24 dev $(ip -o -4 route show default | awk '{print $5}')", timeout=40)
+    m = re.search(r"curl=(\d+)", out)
+    check("Guest with root cannot use a spoofed source IP (nwfilter clean-traffic)", bool(m) and m.group(1) != "0", out.strip()[-60:])
+    code, out = g.rc("curl -s -o /dev/null -m 6 -w '%{http_code}' https://1.1.1.1/; echo")
+    check("Allowed HTTPS still works from the real address afterwards", re.search(r"\b(200|301|302|403)\b", out) is not None, out.strip()[-40:])
     check("Guest sees only its own disk + seed, no USB devices", "vda" in out and out.strip().endswith("0"), out.strip()[-80:])
 
     log("== Policy change cuts access live")
@@ -171,8 +178,13 @@ def main():
     check("After removing HTTPS rule: 1.1.1.1:443 denied", not tcp_from_guest(g, "1.1.1.1", 443))
 
     log("== Watchdog: external tampering (dormant table)")
+    t0 = time.time()
     sh("nft", "add", "table", "inet", "sterile", "{ flags dormant; }")
-    time.sleep(25)
+    while time.time() - t0 < 20 and "dormant" in sh("nft", "list", "table", "inet", "sterile").stdout:
+        time.sleep(0.05)
+    dt = time.time() - t0
+    check("Event-driven watchdog restored the table in < 3 s", dt < 3, f"{dt:.2f} s")
+    time.sleep(3)
     _, events = api("GET", "/api/audit?limit=50")
     kinds = [e["kind"] for e in events]
     check("Watchdog detected drift", "network.drift_detected" in kinds)
@@ -185,6 +197,34 @@ def main():
     state = sh("virsh", "-c", "qemu:///system", "domstate", f"sterile-{WS}").stdout.strip()
     check("VM resumed after verified restore", state == "running", state)
     check("Guest still isolated after restore: 8.8.8.8:443 denied", not tcp_from_guest(g, "8.8.8.8", 443))
+
+    log("== nwfilter and libvirt hook")
+    nb = sh("virsh", "-c", "qemu:///system", "nwfilter-binding-list").stdout
+    check("clean-traffic nwfilter binding is active for the guest NIC", "clean-traffic" in nb, nb.strip().splitlines()[-1] if nb.strip() else "")
+    api("POST", "/api/workspaces", {"name": "hk", "vcpus": 1, "memory_mib": 512, "disk_gib": 5})
+    sh("systemctl", "stop", "sterile-core")
+    sh("nft", "delete", "table", "inet", "sterile")
+    r = sh("virsh", "-c", "qemu:///system", "net-start", "sterile-hk")
+    check("libvirt hook refuses to start a workspace network without a verified ruleset", r.returncode != 0, (r.stderr or r.stdout).strip()[-90:])
+    sh("systemctl", "start", "sterile-core")
+    time.sleep(3)
+    _, net = api("GET", "/api/network")
+    check("Core restores the ruleset on start", net["static"]["ok"])
+    api("DELETE", "/api/workspaces/hk")
+
+    log("== Browser login via one-time ticket")
+    _, t = api("POST", "/api/session/ticket")
+    req = urllib.request.Request(API + "/api/session/redeem", method="POST", data=json.dumps({"ticket": t["ticket"]}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    sess = json.loads(urllib.request.urlopen(req).read())["token"]
+    try:
+        urllib.request.urlopen(urllib.request.Request(API + "/api/session/redeem", method="POST",
+                               data=json.dumps({"ticket": t["ticket"]}).encode(), headers={"Content-Type": "application/json"}))
+        reused = True
+    except urllib.error.HTTPError:
+        reused = False
+    st = urllib.request.urlopen(urllib.request.Request(API + "/api/status", headers={"Authorization": f"Bearer {sess}"})).status
+    check("Ticket redeems once into a working session", st == 200 and not reused)
 
     log("== Delete")
     g.c.close()

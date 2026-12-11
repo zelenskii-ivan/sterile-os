@@ -18,6 +18,9 @@ use std::sync::Mutex;
 
 pub struct Audit {
     conn: Mutex<Connection>,
+    /// `audit.head`: last (seq, hash) written outside the database. Truncating the
+    /// tail of the table no longer verifies (REVIEW-001 #14).
+    anchor: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,22 +69,30 @@ impl Audit {
              CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
                BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;",
         )?;
-        Ok(Self { conn: Mutex::new(conn) })
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Self { conn: Mutex::new(conn), anchor: path.with_extension("head") })
     }
 
     pub fn record(&self, actor: &str, kind: &str, detail: serde_json::Value) -> Result<Event> {
-        let conn = self.conn.lock().unwrap();
-        let (seq, prev): (i64, String) = conn
+        let mut conn = self.conn.lock().unwrap();
+        // IMMEDIATE: CLI and daemon cannot race on seq
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (seq, prev): (i64, String) = tx
             .query_row("SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap_or((0, GENESIS.to_string()));
         let seq = seq + 1;
         let ts = now();
         let d = detail.to_string();
         let hash = digest(&prev, seq, &ts, actor, kind, &d);
-        conn.execute(
+        tx.execute(
             "INSERT INTO events(seq, ts, actor, kind, detail, prev_hash, hash) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![seq, ts, actor, kind, d, prev, hash],
         )?;
+        tx.commit()?;
+        let tmp = self.anchor.with_extension("head.tmp");
+        if std::fs::write(&tmp, format!("{seq} {hash}\n")).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.anchor);
+        }
         tracing::info!(target: "sterile_audit", seq, actor, kind, detail = %d, hash = %hash, "audit");
         Ok(Event { seq, ts, actor: actor.into(), kind: kind.into(), detail, hash })
     }
@@ -120,6 +131,15 @@ impl Audit {
             prev = hash;
             expected_seq += 1;
         }
+        // compare the chain head with the external anchor (detects tail truncation)
+        if let Ok(a) = std::fs::read_to_string(&self.anchor) {
+            let mut it = a.split_whitespace();
+            if let (Some(s), Some(h)) = (it.next().and_then(|x| x.parse::<i64>().ok()), it.next()) {
+                if s != n || h != prev {
+                    return Ok(ChainStatus { ok: false, records: n, first_bad_seq: Some(n.min(s) + 1), head: prev });
+                }
+            }
+        }
         Ok(ChainStatus { ok: true, records: n, first_bad_seq: None, head: prev })
     }
 }
@@ -153,6 +173,26 @@ mod tests {
         let s = a.verify().unwrap();
         assert!(!s.ok);
         assert_eq!(s.first_bad_seq, Some(3));
-        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(p.with_extension("head"));
+    }
+
+    #[test]
+    fn tail_truncation_is_detected_via_anchor() {
+        let p = tmp();
+        let a = Audit::open(&p).unwrap();
+        for i in 0..5 {
+            a.record("test", "event", serde_json::json!({"i": i})).unwrap();
+        }
+        assert!(a.verify().unwrap().ok);
+        {
+            let c = a.conn.lock().unwrap();
+            c.execute_batch("DROP TRIGGER events_no_delete; DELETE FROM events WHERE seq >= 4;").unwrap();
+        }
+        let s = a.verify().unwrap();
+        assert!(!s.ok, "truncated tail must not verify");
+        assert_eq!(s.first_bad_seq, Some(4));
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(p.with_extension("head"));
     }
 }

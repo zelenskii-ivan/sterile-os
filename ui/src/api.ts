@@ -1,13 +1,23 @@
-// Access token: delivered by the `sterile-control` launcher in the URL fragment
-// (#token=…), which is never sent to any server. It is moved to sessionStorage
-// and removed from the address bar immediately.
+// Login: the `sterile-control` launcher opens the page with a single-use ticket
+// in the URL fragment (#ticket=…, valid 60 s, never sent to a server as part of a
+// request URL). The page redeems it for a session token kept in sessionStorage and
+// clears the address bar. The long-lived installation token never reaches the browser.
 const KEY = "sterile.token";
 
-export function initToken(): string | null {
-  const m = location.hash.match(/token=([0-9a-f]{32,128})/);
+export async function initToken(): Promise<string | null> {
+  const m = location.hash.match(/ticket=([0-9a-f]{32,96})/);
   if (m) {
-    sessionStorage.setItem(KEY, m[1]);
     history.replaceState(null, "", location.pathname);
+    try {
+      const r = await fetch("/api/session/redeem", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ticket: m[1] }),
+      });
+      if (r.ok) sessionStorage.setItem(KEY, (await r.json()).token);
+    } catch {
+      /* fall through to the login form */
+    }
   }
   return sessionStorage.getItem(KEY);
 }

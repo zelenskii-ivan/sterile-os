@@ -113,6 +113,10 @@ pub fn domain_xml(ws: &WorkspaceRec, disk: &Path, seed: &Path) -> String {
       <source network='{name}'/>
       <mac address='{mac}'/>
       <model type='virtio'/>
+      <!-- libvirt nwfilter: guest cannot spoof MAC, IP or ARP (REVIEW-001 #6) -->
+      <filterref filter='clean-traffic'>
+        <parameter name='IP' value='{guest_ip}'/>
+      </filterref>
     </interface>
     <controller type='usb' model='none'/>
     <serial type='pty'><target port='0'/></serial>
@@ -132,6 +136,7 @@ pub fn domain_xml(ws: &WorkspaceRec, disk: &Path, seed: &Path) -> String {
         disk = xml_escape(&disk.to_string_lossy()),
         seed = xml_escape(&seed.to_string_lossy()),
         mac = mac(ws.index),
+        guest_ip = netpolicy::guest_ip(ws.index),
     )
 }
 
@@ -324,6 +329,7 @@ mod tests {
         assert!(x.contains("<model type='vga'"), "guest needs a VGA adapter to boot (GRUB)");
         assert!(x.contains("<nosharepages/>"));
         assert!(x.contains("52:54:00:77:03:0a"));
+        assert!(x.contains("<filterref filter='clean-traffic'>") && x.contains("value='10.77.3.10'"), "anti-spoofing filter");
     }
 
     #[test]

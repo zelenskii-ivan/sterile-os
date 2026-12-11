@@ -231,6 +231,7 @@ while True:
 pr=[o for o in objs if "checks" in o][0]
 v={c["name"]:c["verdict"] for c in pr["checks"]}
 print("   ", v)
+for c in pr["checks"]: print("     ", c["name"], "|", c["detail"])
 assert pr["ok"] is False
 assert v["Позитивный контроль пути зонда"]=="pass", "control must pass once STP port forwards"
 assert v["Workspace → other workspace"]=="fail", "canary must detect inter-workspace leak"
@@ -238,6 +239,14 @@ assert v["Non-allowlisted egress (TCP)"]=="fail"
 ' && ok "probe on STP bridge: control passes, leaks reported as FAIL (incl. other workspace)" || bad "probe on STP bridge"
 ip link set stbr0 type bridge stp_state 0; ip link set stbr0 type bridge forward_delay 0
 "$BIN" --data-dir "$D" netguard >/dev/null 2>&1
+
+say "Regression (review #10): foreign netdev hook on a workspace bridge is reported"
+nft add table netdev e2e_foreign
+nft add chain netdev e2e_foreign in '{ type filter hook ingress device stbr0 priority 0; }'
+FOUT=$("$BIN" --data-dir "$D" verify 2>/dev/null)
+case "$FOUT" in *"foreign hook: netdev chain"*) ok "verify reports foreign netdev hook" ;; *) bad "foreign netdev hook not reported" ;; esac
+nft delete table netdev e2e_foreign
+"$BIN" --data-dir "$D" verify >/dev/null 2>&1 && ok "verify clean again" || bad "verify after removing foreign hook"
 
 say "Audit chain"
 "$BIN" --data-dir "$D" audit-verify >/dev/null 2>&1 && ok "audit hash chain intact" || bad "audit chain"

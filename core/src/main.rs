@@ -213,6 +213,7 @@ async fn main() -> Result<()> {
                 op_lock: tokio::sync::Mutex::new(()),
                 last_static: Default::default(),
                 last_probe: Default::default(),
+                auth: Default::default(),
             });
             app.audit.record("core", "core.start", serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }))?;
             let rep = app.enforce("core").await?;
@@ -220,12 +221,23 @@ async fn main() -> Result<()> {
                 tracing::error!("initial ruleset verification failed: {:?}", rep.differences);
             }
             {
+                // Event-driven watchdog (REVIEW-001 #5): `nft monitor` reports any change to
+                // table inet sterile (incl. dormant flag, delete, flush) within milliseconds;
+                // the periodic tick stays as a fallback if the monitor dies.
+                let wake = Arc::new(tokio::sync::Notify::new());
+                tokio::spawn(connector::monitor(wake.clone()));
                 let app = app.clone();
                 tokio::spawn(async move {
                     let mut iv = tokio::time::interval(std::time::Duration::from_secs(watchdog_secs.max(5)));
                     iv.tick().await;
                     loop {
-                        iv.tick().await;
+                        tokio::select! {
+                            _ = iv.tick() => {}
+                            _ = wake.notified() => {
+                                // debounce bursts of events from one transaction
+                                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                            }
+                        }
                         app.watchdog_tick().await;
                     }
                 });

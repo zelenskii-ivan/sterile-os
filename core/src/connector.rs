@@ -124,7 +124,84 @@ fn drop_counters(v: &Value) -> Vec<(String, u64)> {
     res
 }
 
+/// Is this `nft monitor` line about our live table (not the scratch table)?
+pub fn monitor_line_relevant(line: &str) -> bool {
+    match line.find("inet sterile") {
+        Some(i) => {
+            let rest = &line[i + "inet sterile".len()..];
+            rest.is_empty() || rest.starts_with(' ') || rest.starts_with('{')
+        }
+        None => line.contains("flush ruleset"),
+    }
+}
+
+/// Follow `nft monitor ruleset` forever and wake the watchdog on relevant events.
+pub async fn monitor(wake: std::sync::Arc<tokio::sync::Notify>) {
+    use tokio::io::AsyncBufReadExt;
+    loop {
+        let child = tokio::process::Command::new("nft")
+            .args(["monitor", "ruleset"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        if let Ok(mut child) = child {
+            if let Some(out) = child.stdout.take() {
+                let mut lines = tokio::io::BufReader::new(out).lines();
+                while let Ok(Some(l)) = lines.next_line().await {
+                    if monitor_line_relevant(&l) {
+                        wake.notify_one();
+                    }
+                }
+            }
+            let _ = child.kill().await;
+        }
+        tracing::warn!("nft monitor ended; restarting in 2 s (periodic watchdog still active)");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// Hooks outside `inet sterile` that could see or redirect workspace traffic before
+/// our forward/input chains: any bridge-family base chain, and netdev chains or
+/// flowtables bound to workspace bridges or guest taps (REVIEW-001 #10).
+pub fn foreign_hooks(ruleset: &Value) -> Vec<String> {
+    let ours = |d: &str| d.starts_with("stbr") || d.starts_with("vnet") || d.starts_with("stpv");
+    let devs = |o: &Value| -> Vec<String> {
+        let mut v = Vec::new();
+        for k in ["dev", "devs", "devices"] {
+            match o.get(k) {
+                Some(Value::String(s)) => v.push(s.clone()),
+                Some(Value::Array(a)) => v.extend(a.iter().filter_map(|x| x.as_str().map(String::from))),
+                _ => {}
+            }
+        }
+        v
+    };
+    let mut out = Vec::new();
+    for it in ruleset.get("nftables").and_then(|x| x.as_array()).into_iter().flatten() {
+        if let Some(c) = it.get("chain") {
+            let fam = c["family"].as_str().unwrap_or("");
+            let based = c.get("hook").is_some();
+            let d = devs(c);
+            if fam == "bridge" && based {
+                out.push(format!("bridge-family base chain {} {} (hook {})", c["table"], c["name"], c["hook"]));
+            } else if fam == "netdev" && based && (d.is_empty() || d.iter().any(|x| ours(x))) {
+                out.push(format!("netdev chain {} {} on {:?}", c["table"], c["name"], d));
+            }
+        } else if let Some(f) = it.get("flowtable") {
+            if devs(f).iter().any(|x| ours(x)) {
+                out.push(format!("flowtable {} {} on workspace devices", f["table"], f["name"]));
+            }
+        }
+    }
+    out
+}
+
 pub async fn verify_static(workspaces: &[WorkspaceNet]) -> Result<StaticReport> {
+    let foreign = match cmd::run("nft", &["-j", "list", "ruleset"], None, cmd::SHORT).await {
+        Ok(o) if o.ok() => serde_json::from_str::<Value>(&o.stdout).map(|v| foreign_hooks(&v)).unwrap_or_default(),
+        _ => vec!["cannot list full ruleset to look for foreign hooks".into()],
+    };
     let live = list_json(TABLE).await?;
     // load expectation into scratch table (kernel canonicalisation)
     let script = format!("table inet {SCRATCH} {{}}\ndelete table inet {SCRATCH}\n{}", netpolicy::render_table(SCRATCH, workspaces));
@@ -142,13 +219,15 @@ pub async fn verify_static(workspaces: &[WorkspaceNet]) -> Result<StaticReport> 
             table_present: false,
             expected_items: exp.len(),
             live_items: 0,
-            differences: vec!["table inet sterile is missing from the kernel".into()],
+            differences: std::iter::once("table inet sterile is missing from the kernel".to_string())
+                .chain(foreign.iter().map(|f| format!("foreign hook: {f}")))
+                .collect(),
             ip_forward,
             drop_counters: vec![],
         });
     };
     let got = normalize(&live);
-    let mut differences = Vec::new();
+    let mut differences: Vec<String> = foreign.iter().map(|f| format!("foreign hook: {f}")).collect();
     let n = exp.len().max(got.len());
     for i in 0..n {
         match (exp.get(i), got.get(i)) {
@@ -194,6 +273,27 @@ mod tests {
         let a = json!({"nftables":[{"table":{"family":"inet","name":"sterile","handle":1}}]});
         let b = json!({"nftables":[{"table":{"family":"inet","name":"sterile","handle":1,"flags":["dormant"]}}]});
         assert_ne!(normalize(&a), normalize(&b));
+    }
+
+    #[test]
+    fn foreign_hooks_on_workspace_devices_are_flagged() {
+        let r = json!({"nftables":[
+            {"chain":{"family":"netdev","table":"x","name":"in","hook":"ingress","dev":"stbr0"}},
+            {"chain":{"family":"netdev","table":"x","name":"lan","hook":"ingress","dev":"eth0"}},
+            {"chain":{"family":"bridge","table":"y","name":"f","hook":"forward"}},
+            {"chain":{"family":"inet","table":"filter","name":"forward","hook":"forward"}}]});
+        let f = foreign_hooks(&r);
+        assert_eq!(f.len(), 2, "{f:?}");
+    }
+
+    #[test]
+    fn monitor_filter() {
+        assert!(monitor_line_relevant("add table inet sterile { flags dormant; }"));
+        assert!(monitor_line_relevant("delete table inet sterile"));
+        assert!(monitor_line_relevant("add rule inet sterile ws0 accept"));
+        assert!(!monitor_line_relevant("add table inet sterile_expect"));
+        assert!(!monitor_line_relevant("add rule inet sterile_expect ws0 drop"));
+        assert!(!monitor_line_relevant("add table inet filter"));
     }
 
     #[test]

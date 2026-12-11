@@ -34,6 +34,8 @@ pub struct App {
     pub probe_cfg: ProbeConfig,
     pub self_exe: String,
     pub token: String,
+    /// One-time tickets (launcher → browser) and the sessions they were exchanged for.
+    pub auth: std::sync::Mutex<AuthState>,
     pub port: u16,
     pub op_lock: Mutex<()>,
     pub last_static: RwLock<Option<(String, StaticReport)>>,
@@ -41,6 +43,34 @@ pub struct App {
 }
 
 pub type Shared = Arc<App>;
+
+/// Browser login without putting the long-lived token into argv/URL/history
+/// (REVIEW-001 #7): `sterile-control` trades the token for a single-use ticket
+/// valid 60 s; the page redeems it for a session token valid 12 h.
+#[derive(Default)]
+pub struct AuthState {
+    tickets: HashMap<String, std::time::Instant>,
+    sessions: HashMap<String, std::time::Instant>,
+}
+const TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+impl AuthState {
+    fn purge(&mut self) {
+        let now = std::time::Instant::now();
+        self.tickets.retain(|_, t| now.duration_since(*t) < TICKET_TTL);
+        self.sessions.retain(|_, t| now.duration_since(*t) < SESSION_TTL);
+    }
+    fn session_valid(&mut self, tok: &str) -> bool {
+        self.purge();
+        self.sessions.keys().any(|k| ct_eq(k, tok))
+    }
+}
 
 pub struct ApiError(StatusCode, String);
 impl IntoResponse for ApiError {
@@ -78,8 +108,8 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
     if req.uri().path().starts_with("/api/") {
         let supplied =
             req.headers().get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("");
-        use subtle::ConstantTimeEq;
-        let ok: bool = (supplied.len() == app.token.len()) && bool::from(supplied.as_bytes().ct_eq(app.token.as_bytes()));
+        let public = req.uri().path() == "/api/session/redeem";
+        let ok = public || ct_eq(supplied, &app.token) || app.auth.lock().unwrap().session_valid(supplied);
         if !ok {
             return ApiError(StatusCode::UNAUTHORIZED, "missing or invalid token".into()).into_response();
         }
@@ -107,7 +137,9 @@ pub fn router(app: Shared, ui_dir: Option<std::path::PathBuf>) -> Router {
         .route("/api/workspaces/{name}/verify", post(verify_ws))
         .route("/api/workspaces/{name}/policy", get(get_policy).put(put_policy))
         .route("/api/audit", get(audit_list))
-        .route("/api/audit/verify", get(audit_verify));
+        .route("/api/audit/verify", get(audit_verify))
+        .route("/api/session/ticket", post(issue_ticket))
+        .route("/api/session/redeem", post(redeem_ticket));
     let mut r = api;
     if let Some(dir) = ui_dir {
         let index = dir.join("index.html");
@@ -427,4 +459,43 @@ async fn audit_list(State(app): State<Shared>, Query(q): Query<Limit>) -> R<Json
 }
 async fn audit_verify(State(app): State<Shared>) -> R<Json<Value>> {
     Ok(Json(json!(app.audit.verify()?)))
+}
+
+// ---------------------------------------------------------------- browser login
+
+async fn issue_ticket(State(app): State<Shared>, headers: axum::http::HeaderMap) -> R<Json<Value>> {
+    // only the long-lived token (the launcher) may issue tickets, not a browser session
+    let supplied = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("");
+    if !ct_eq(supplied, &app.token) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "tickets require the installation token".into()));
+    }
+    let t = hex::encode(rand::random::<[u8; 24]>());
+    let mut a = app.auth.lock().unwrap();
+    a.purge();
+    a.tickets.insert(t.clone(), std::time::Instant::now());
+    Ok(Json(json!({ "ticket": t, "ttl_s": TICKET_TTL.as_secs() })))
+}
+
+#[derive(Deserialize)]
+struct Redeem {
+    ticket: String,
+}
+
+async fn redeem_ticket(State(app): State<Shared>, Json(r): Json<Redeem>) -> R<Json<Value>> {
+    let session = {
+        let mut a = app.auth.lock().unwrap();
+        a.purge();
+        let key = a.tickets.keys().find(|k| ct_eq(k, &r.ticket)).cloned();
+        match key {
+            Some(k) => {
+                a.tickets.remove(&k); // single use
+                let s = hex::encode(rand::random::<[u8; 32]>());
+                a.sessions.insert(s.clone(), std::time::Instant::now());
+                s
+            }
+            None => return Err(ApiError(StatusCode::UNAUTHORIZED, "ticket invalid, expired or already used".into())),
+        }
+    };
+    let _ = app.audit.record("api", "session.opened", json!({ "ttl_h": SESSION_TTL.as_secs() / 3600 }));
+    Ok(Json(json!({ "token": session })))
 }

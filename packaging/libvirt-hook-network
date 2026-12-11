@@ -1,0 +1,12 @@
+#!/bin/sh
+# /etc/libvirt/hooks/network — installed by STERILE OS (REVIEW-001 #11).
+# libvirt calls it as: network <name> <operation> <sub-operation> -
+# A STERILE workspace network may only start if the kernel ruleset is present
+# and verified; a non-zero exit makes libvirt refuse to start the network.
+case "$1" in sterile-*) ;; *) exit 0 ;; esac
+[ "$2" = "start" ] && [ "$3" = "begin" ] || exit 0
+if ! /usr/bin/sterile-core verify >/dev/null 2>&1; then
+  echo "STERILE: ruleset not verified — refusing to start network $1" >&2
+  exit 1
+fi
+exit 0
